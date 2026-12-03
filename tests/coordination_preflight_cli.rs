@@ -727,3 +727,66 @@ fn batch_move_unsafe_then_timeout_keeps_every_item_for_safe_retry() {
         b"second contents"
     );
 }
+
+#[test]
+fn move_with_no_safety_peer_commits_and_reports_one_correlated_outcome() {
+    let fixture = Fixture::new();
+    let observer = IpcClient::spawn(&fixture, "move-events", &["events"]);
+    let ready = observer.ready();
+    let root = fixture.root().join("move-no-peer");
+    let source_directory = root.join("source");
+    let destination_directory = root.join("destination");
+    fs::create_dir_all(&source_directory).unwrap();
+    fs::create_dir_all(&destination_directory).unwrap();
+    fs::write(destination_directory.join("landing"), b"stay").unwrap();
+    let source = source_directory.join("solo");
+    let destination = destination_directory.join("solo");
+    fs::write(&source, b"contents").unwrap();
+
+    let mut tui = Tui::spawn(&fixture, &source_directory);
+    wait_for_tui_registration(&fixture, connection_number(&ready));
+    assert!(tui.wait_for_screen_text(0, "solo", TIMEOUT));
+    cut_current_into_destination(&mut tui);
+
+    let event = observer.wait_for("verified_event");
+    let terminal = observer.wait_for("terminal_outcome");
+    assert_eq!(terminal["status"], "committed");
+    assert_eq!(terminal["origin_id"], event["origin_id"]);
+    assert_eq!(terminal["operation_id"], event["operation_id"]);
+    assert_eq!(event["item"]["kind"], "move");
+    assert_eq!(event["item"]["source"], native_path(&source));
+    assert_eq!(
+        event["item"]["actual_destination"],
+        native_path(&destination)
+    );
+    assert!(!source.exists());
+    assert_eq!(fs::read(&destination).unwrap(), b"contents");
+}
+
+#[cfg(unix)]
+#[test]
+fn move_warns_and_remains_usable_when_discovery_is_unavailable() {
+    let fixture = Fixture::new();
+    fs::remove_dir_all(fixture.runtime()).unwrap();
+    fs::write(fixture.runtime(), b"not a directory").unwrap();
+    let root = fixture.root().join("move-unavailable");
+    let source_directory = root.join("source");
+    let destination_directory = root.join("destination");
+    fs::create_dir_all(&source_directory).unwrap();
+    fs::create_dir_all(&destination_directory).unwrap();
+    fs::write(destination_directory.join("landing"), b"stay").unwrap();
+    let source = source_directory.join("local");
+    let destination = destination_directory.join("local");
+    fs::write(&source, b"contents").unwrap();
+
+    let mut tui = Tui::spawn(&fixture, &source_directory);
+    assert!(tui.wait_for_screen_text(0, "local", TIMEOUT));
+    let warning_mark = tui.mark();
+    cut_current_into_destination(&mut tui);
+
+    assert!(tui.wait_for_screen_text(warning_mark, "Coordination unavailable", TIMEOUT));
+    assert!(tui.wait_for_screen_text(warning_mark, "were not checked", TIMEOUT));
+    wait_for_path(&destination);
+    assert!(!source.exists());
+    assert_eq!(fs::read(&destination).unwrap(), b"contents");
+}
