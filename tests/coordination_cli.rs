@@ -976,6 +976,92 @@ mod unix_acceptance {
     }
 
     #[test]
+    fn a_second_elio_instance_updates_its_visible_directory() {
+        let fixture = Fixture::new();
+        let (events, ready) = register_client(&fixture, "peer-events", &["events"]);
+        let mut last_connection = connection_number(&ready);
+        let directory = fixture.operation_dir("peer-instance");
+        let source = directory.join("peer-old");
+        let destination = directory.join("peer-new");
+        fs::write(&source, b"peer contents").unwrap();
+
+        let mut peer = launch_registered_tui(&fixture, &directory, &mut last_connection);
+        assert!(peer.wait_for_text(0, b"peer-old", PROCESS_TIMEOUT));
+        let mut producer = launch_registered_tui(&fixture, &directory, &mut last_connection);
+        let (mut preflight, _) = register_client(&fixture, "peer-safety", &["preflight"]);
+
+        let mark = peer.mark();
+        producer.send(b"r\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7fpeer-new\r");
+        let proposal = wait_for_proposal(&preflight, "rename");
+        assert_single_target(&proposal, &source, Some(&destination), false);
+        reply(&mut preflight, &proposal, "safe", None);
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        while source.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "producer did not rename the file"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let changed_at = Instant::now();
+        // Ratatui writes changed cells, so the unchanged "peer-" prefix is not re-emitted.
+        assert!(
+            peer.wait_for_text(mark, b"new", UI_DELIVERY_LIMIT),
+            "peer TUI did not redraw the renamed file within one second"
+        );
+        assert!(changed_at.elapsed() <= UI_DELIVERY_LIMIT);
+        wait_for_event_outcome(&events, &proposal, "committed", 1, || destination.exists());
+        wait_for_preflight_terminal(&preflight, &proposal, "committed");
+        producer.stop();
+        peer.stop();
+    }
+
+    #[test]
+    fn a_registered_producer_works_without_safety_peers() {
+        let fixture = Fixture::new();
+        let (events, ready) = register_client(&fixture, "no-peer-events", &["events"]);
+        let mut last_connection = connection_number(&ready);
+        let directory = fixture.operation_dir("no-safety-peer");
+        let source = directory.join("a");
+        let destination = directory.join("b");
+        fs::write(&source, b"no safety peer").unwrap();
+        let mut producer = launch_registered_tui(&fixture, &directory, &mut last_connection);
+        producer.send(b"r\x7fb\r");
+        let event = events.wait_for_type("verified_event", OPERATION_TIMEOUT);
+        assert_eq!(event["item"]["source"], native_path(&source));
+        assert_eq!(
+            event["item"]["actual_destination"],
+            native_path(&destination)
+        );
+        assert!(!source.exists() && destination.exists());
+        let terminal = events.wait_for_type("terminal_outcome", OPERATION_TIMEOUT);
+        assert_eq!(terminal["operation_id"], event["operation_id"]);
+        assert_eq!(terminal["status"], "committed");
+        producer.stop();
+    }
+
+    #[test]
+    fn unavailable_discovery_warns_and_keeps_local_rename_usable() {
+        let fixture = Fixture::new();
+        fs::remove_dir_all(&fixture.runtime).unwrap();
+        fs::write(&fixture.runtime, b"not a runtime directory").unwrap();
+        let directory = fixture.operation_dir("unavailable-discovery");
+        let source = directory.join("a");
+        let destination = directory.join("b");
+        fs::write(&source, b"unavailable broker").unwrap();
+        let mut tui = TuiProcess::spawn(&fixture, &directory);
+        assert!(tui.wait_for_text(0, b"unavailable broker", PROCESS_TIMEOUT));
+        let mark = tui.mark();
+        tui.send(b"r\x7fb\r");
+        assert!(
+            tui.wait_for_text(mark, b"Coordination unavailable", PROCESS_TIMEOUT),
+            "a mutation without broker discovery must warn rather than claim safety"
+        );
+        assert!(!source.exists() && destination.exists());
+        tui.stop();
+    }
+
+    #[test]
     fn independent_cli_clients_coordinate_real_tui_filesystem_operations() {
         let fixture = Fixture::new();
         let (event_client, event_ready) = register_client(&fixture, "event-observer", &["events"]);
