@@ -43,8 +43,10 @@ impl App {
     }
 
     pub(crate) fn confirm_bulk_rename(&mut self) -> Result<()> {
-        let confirmation = self.file_operations.confirm_bulk_rename();
-        self.apply_bulk_rename_confirmation(confirmation)
+        let Some(plan) = self.file_operations.prepare_bulk_rename_plan() else {
+            return Ok(());
+        };
+        self.begin_coordinated_bulk_rename(plan, false)
     }
 
     #[cfg(unix)]
@@ -114,22 +116,21 @@ impl App {
     }
 
     pub(crate) fn confirm_editor_rename(&mut self) -> Result<()> {
-        let confirmation = self.file_operations.confirm_editor_rename();
-        self.apply_bulk_rename_confirmation(confirmation)
-    }
-
-    fn apply_bulk_rename_confirmation(
-        &mut self,
-        confirmation: crate::file_operations::BulkRenameConfirmation,
-    ) -> Result<()> {
-        let completion = match confirmation {
-            crate::file_operations::BulkRenameConfirmation::None => return Ok(()),
-            crate::file_operations::BulkRenameConfirmation::Status(status) => {
+        let plan = match self.file_operations.prepare_editor_rename_plan() {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Ok(()),
+            Err(status) => {
                 self.status = status;
                 return Ok(());
             }
-            crate::file_operations::BulkRenameConfirmation::Applied(completion) => completion,
         };
+        self.begin_coordinated_bulk_rename(plan, true)
+    }
+
+    pub(crate) fn apply_bulk_rename_completion(
+        &mut self,
+        completion: crate::file_operations::BulkRenameCompletion,
+    ) -> Result<()> {
         let reload_cwd = self
             .current_directory_escape_for_paths(&completion.changed_old_paths)
             .unwrap_or_else(|| self.file_browser.cwd.clone());

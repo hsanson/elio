@@ -25,6 +25,7 @@ pub(crate) struct EditorRenameConfirmOverlay {
     pub(crate) root: PathBuf,
     pub(crate) scroll: usize,
     pub(crate) confirmed: bool,
+    pub(crate) error: Option<String>,
 }
 #[cfg(unix)]
 use std::{
@@ -47,12 +48,6 @@ pub(crate) struct EditorBulkRenameLaunch {
 pub(crate) enum EditorRenameReview {
     Ready,
     Status(String),
-}
-
-pub(crate) enum BulkRenameConfirmation {
-    None,
-    Status(String),
-    Applied(BulkRenameCompletion),
 }
 
 pub(crate) struct BulkRenameCompletion {
@@ -178,6 +173,7 @@ impl FileOperationsState {
                         root,
                         scroll: 0,
                         confirmed: true,
+                        error: None,
                     });
                     Ok(EditorRenameReview::Ready)
                 }
@@ -191,24 +187,54 @@ impl FileOperationsState {
         result
     }
 
-    pub(crate) fn confirm_editor_rename(&mut self) -> BulkRenameConfirmation {
-        let Some(overlay) = &self.editor_rename_confirm else {
-            return BulkRenameConfirmation::None;
+    pub(crate) fn prepare_bulk_rename_plan(&mut self) -> Option<Vec<RenameOp>> {
+        prepare_bulk_rename_overlay(&mut self.bulk_rename)
+    }
+
+    pub(crate) fn apply_prepared_bulk_rename(
+        &mut self,
+        plan: &[RenameOp],
+    ) -> std::result::Result<BulkRenameCompletion, String> {
+        let Some(current) = self.prepare_bulk_rename_plan() else {
+            return Err(self
+                .bulk_rename
+                .as_ref()
+                .and_then(|overlay| overlay.line_errors.get(overlay.cursor_line))
+                .and_then(Option::as_ref)
+                .cloned()
+                .unwrap_or_else(|| "Rename changed during safety check; review and retry".into()));
         };
-        let plan = match build_rename_plan(&overlay.items, &overlay.new_names, Some(&overlay.root))
-        {
-            Ok(plan) => plan,
-            Err(errors) => {
-                return BulkRenameConfirmation::Status(editor_validation_status(&errors));
-            }
-        };
-        match apply_rename_plan(&plan) {
-            Ok(completion) => {
-                self.editor_rename_confirm = None;
-                BulkRenameConfirmation::Applied(completion)
-            }
-            Err(error) => BulkRenameConfirmation::Status(error.to_string()),
+        if current != plan {
+            return Err("Rename changed during safety check; review and retry".into());
         }
+        let completion = apply_rename_plan(plan).map_err(|error| error.to_string())?;
+        self.bulk_rename = None;
+        Ok(completion)
+    }
+
+    pub(crate) fn prepare_editor_rename_plan(
+        &self,
+    ) -> std::result::Result<Option<Vec<RenameOp>>, String> {
+        let Some(overlay) = &self.editor_rename_confirm else {
+            return Ok(None);
+        };
+        build_rename_plan(&overlay.items, &overlay.new_names, Some(&overlay.root))
+            .map(Some)
+            .map_err(|errors| editor_validation_status(&errors))
+    }
+
+    pub(crate) fn apply_prepared_editor_rename(
+        &mut self,
+        plan: &[RenameOp],
+    ) -> std::result::Result<BulkRenameCompletion, String> {
+        match self.prepare_editor_rename_plan() {
+            Ok(Some(current)) if current == plan => {}
+            Err(error) => return Err(error),
+            _ => return Err("Rename changed during safety check; review and retry".into()),
+        }
+        let completion = apply_rename_plan(plan).map_err(|error| error.to_string())?;
+        self.editor_rename_confirm = None;
+        Ok(completion)
     }
 
     #[cfg(unix)]
@@ -222,15 +248,12 @@ impl FileOperationsState {
     }
 }
 
-pub(super) fn confirm_bulk_rename_overlay(
+pub(super) fn prepare_bulk_rename_overlay(
     overlay: &mut Option<super::bulk_rename::BulkRenameOverlay>,
-) -> BulkRenameConfirmation {
-    let Some(rename) = overlay else {
-        return BulkRenameConfirmation::None;
-    };
-    let plan = build_rename_plan(&rename.items, &rename.new_names, rename.root.as_deref());
-    let ops = match plan {
-        Ok(ops) => ops,
+) -> Option<Vec<RenameOp>> {
+    let rename = overlay.as_mut()?;
+    match build_rename_plan(&rename.items, &rename.new_names, rename.root.as_deref()) {
+        Ok(ops) => Some(ops),
         Err(errors) => {
             if let Some(error_line) = errors.iter().position(Option::is_some) {
                 rename.line_errors = errors;
@@ -240,15 +263,8 @@ pub(super) fn confirm_bulk_rename_overlay(
                     .min(rename.new_names[error_line].chars().count());
                 rename.preferred_col = rename.cursor_col;
             }
-            return BulkRenameConfirmation::None;
+            None
         }
-    };
-    match apply_rename_plan(&ops) {
-        Ok(completion) => {
-            *overlay = None;
-            BulkRenameConfirmation::Applied(completion)
-        }
-        Err(error) => BulkRenameConfirmation::Status(error.to_string()),
     }
 }
 
@@ -279,12 +295,13 @@ fn editor_validation_status(errors: &[Option<String>]) -> String {
         .unwrap_or_else(|| "Editor rename aborted".to_string())
 }
 
-#[derive(Clone, Debug)]
-struct RenameOp {
-    old_path: PathBuf,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RenameOp {
+    pub(crate) old_path: PathBuf,
     original_label: String,
     new_label: String,
-    new_path: PathBuf,
+    pub(crate) new_path: PathBuf,
+    pub(crate) affects_subtree: bool,
 }
 
 #[derive(Debug, Default)]
@@ -320,7 +337,7 @@ fn build_rename_plan(
 
     let renaming_paths: HashSet<&Path> = items.iter().map(|item| item.path.as_path()).collect();
     let mut seen_new_paths = HashSet::new();
-    let mut first_error = None;
+    let mut ops = Vec::with_capacity(count);
 
     for (index, (item, new_name)) in items.iter().zip(new_names.iter()).enumerate() {
         let new_name = normalized_new_name(new_name, root);
@@ -328,47 +345,52 @@ fn build_rename_plan(
             Ok(path) => path,
             Err(message) => {
                 errors[index] = Some(message);
-                first_error.get_or_insert(index);
                 continue;
             }
         };
-
-        let err = if !seen_new_paths.insert(target.clone()) {
+        let metadata = match fs::symlink_metadata(&item.path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                errors[index] = Some(format!("Could not inspect source: {error}"));
+                continue;
+            }
+        };
+        let affects_subtree = metadata.file_type().is_dir();
+        let target_exists = match path_entry_exists(&target) {
+            Ok(exists) => exists,
+            Err(error) => {
+                errors[index] = Some(format!("Could not inspect destination: {error}"));
+                continue;
+            }
+        };
+        let error = if !seen_new_paths.insert(target.clone()) {
             Some(format!("\"{}\" appears more than once", new_name))
-        } else if item.is_dir && target.starts_with(&item.path) && target != item.path {
-            Some("Cannot move a folder inside itself".to_string())
+        } else if affects_subtree && target.starts_with(&item.path) && target != item.path {
+            Some("Cannot move a folder inside itself".into())
         } else if target.parent().is_some_and(|parent| !parent.is_dir()) {
-            Some("Destination folder does not exist".to_string())
-        } else if target.exists() && !renaming_paths.contains(target.as_path()) {
+            Some("Destination folder does not exist".into())
+        } else if target_exists && !renaming_paths.contains(target.as_path()) {
             Some(format!("\"{}\" already exists", new_name))
         } else {
             None
         };
-
-        if let Some(message) = err {
+        if let Some(message) = error {
             errors[index] = Some(message);
-            first_error.get_or_insert(index);
-        }
-    }
-
-    if first_error.is_some() {
-        return Err(errors);
-    }
-
-    Ok(items
-        .iter()
-        .zip(new_names.iter())
-        .filter_map(|(item, new_name)| {
-            let new_name = normalized_new_name(new_name, root);
-            let new_path = target_path(item, new_name, root).ok()?;
-            (new_path != item.path).then(|| RenameOp {
+        } else if target != item.path {
+            ops.push(RenameOp {
                 old_path: item.path.clone(),
                 original_label: display_label(item, root),
                 new_label: new_name.to_string(),
-                new_path,
-            })
-        })
-        .collect())
+                new_path: target,
+                affects_subtree,
+            });
+        }
+    }
+    if errors.iter().any(Option::is_some) {
+        Err(errors)
+    } else {
+        Ok(ops)
+    }
 }
 
 fn normalized_new_name<'a>(new_name: &'a str, root: Option<&Path>) -> &'a str {
@@ -393,8 +415,8 @@ fn target_path(
         return Ok(root.join(new_name));
     }
 
-    if new_name.contains('/') {
-        return Err("Name cannot contain /".to_string());
+    if new_name.contains('/') || (cfg!(windows) && new_name.contains('\\')) {
+        return Err("Name cannot contain a path separator".to_string());
     }
     Ok(renamed_path(&item.path, new_name))
 }
@@ -418,7 +440,33 @@ fn validate_relative_path(value: &str) -> std::result::Result<(), String> {
     }
 }
 
+fn path_entry_exists(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn revalidate_rename_ops(ops: &[RenameOp]) -> Result<()> {
+    let sources: HashSet<&Path> = ops.iter().map(|op| op.old_path.as_path()).collect();
+    for op in ops {
+        let metadata = fs::symlink_metadata(&op.old_path)?;
+        if metadata.file_type().is_dir() != op.affects_subtree {
+            bail!("Could not rename \"{}\": source changed", op.original_label);
+        }
+        if op.new_path.parent().is_some_and(|parent| !parent.is_dir()) {
+            bail!("Destination folder does not exist");
+        }
+        if path_entry_exists(&op.new_path)? && !sources.contains(op.new_path.as_path()) {
+            bail!("\"{}\" already exists", op.new_label);
+        }
+    }
+    Ok(())
+}
+
 fn apply_rename_ops(ops: &[RenameOp]) -> Result<AppliedRenames> {
+    revalidate_rename_ops(ops)?;
     if ops.is_empty() {
         return Ok(AppliedRenames::default());
     }
@@ -751,6 +799,12 @@ impl FileOperationsState {
         self.editor_rename_confirm
             .as_ref()
             .is_some_and(|overlay| overlay.confirmed)
+    }
+
+    pub fn editor_rename_confirm_error(&self) -> Option<&str> {
+        self.editor_rename_confirm
+            .as_ref()
+            .and_then(|overlay| overlay.error.as_deref())
     }
 
     pub(crate) fn dismiss_editor_rename_confirm(&mut self) {

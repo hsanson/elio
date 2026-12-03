@@ -10,7 +10,7 @@ use crate::{
         },
     },
     file_browser::{DirectoryHistoryMode, DirectoryLoadCompletion, PendingDirectoryLoad},
-    file_operations::RenamePlan,
+    file_operations::{RenameOp, RenamePlan},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -24,10 +24,14 @@ struct OperationRef {
     request_id: RequestId,
 }
 
+enum PendingMutation {
+    Rename { plan: RenamePlan, duplicate: bool },
+    BulkRename { plan: Vec<RenameOp>, editor: bool },
+}
+
 struct Pending {
     reference: OperationRef,
-    plan: RenamePlan,
-    duplicate: bool,
+    mutation: PendingMutation,
     expires: Instant,
 }
 
@@ -74,18 +78,50 @@ impl App {
         plan: RenamePlan,
         duplicate: bool,
     ) -> anyhow::Result<()> {
+        let targets = vec![ProposalTarget {
+            source: NativePath::new(plan.source.clone())?,
+            proposed_destination: Some(NativePath::new(plan.destination.clone())?),
+            subtree: plan.affects_subtree,
+        }];
+        self.begin_coordinated(targets, PendingMutation::Rename { plan, duplicate })
+    }
+
+    pub(crate) fn begin_coordinated_bulk_rename(
+        &mut self,
+        plan: Vec<RenameOp>,
+        editor: bool,
+    ) -> anyhow::Result<()> {
+        if plan.is_empty() {
+            return self.apply_coordinated_bulk_rename(plan, editor, None);
+        }
+        let targets = plan
+            .iter()
+            .map(|op| {
+                Ok(ProposalTarget {
+                    source: NativePath::new(op.old_path.clone())?,
+                    proposed_destination: Some(NativePath::new(op.new_path.clone())?),
+                    subtree: op.affects_subtree,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        self.begin_coordinated(targets, PendingMutation::BulkRename { plan, editor })
+    }
+
+    fn begin_coordinated(
+        &mut self,
+        targets: Vec<ProposalTarget>,
+        mutation: PendingMutation,
+    ) -> anyhow::Result<()> {
         let Some(state) = self.coordination.as_mut() else {
-            return self.apply_coordinated_rename(plan, duplicate, None);
+            return self.execute_coordinated(mutation, None);
         };
         if state.pending.is_some() {
             self.status = "Waiting for another application's safety check".into();
             return Ok(());
         }
         if !state.ready {
-            return self.apply_coordinated_rename(plan, duplicate, None);
+            return self.execute_coordinated(mutation, None);
         }
-        let source = NativePath::new(plan.source.clone())?;
-        let destination = NativePath::new(plan.destination.clone())?;
         state.next_id += 1;
         let id = format!("{}-{}", state.origin_id.0, state.next_id);
         let reference = OperationRef {
@@ -99,11 +135,7 @@ impl App {
             request_id: reference.request_id.clone(),
             deadline_ms: timeout.as_millis() as u64,
             operation: OperationKind::Rename,
-            targets: vec![ProposalTarget {
-                source,
-                proposed_destination: Some(destination),
-                subtree: plan.affects_subtree,
-            }],
+            targets,
         };
         if !state.client.send(WireMessage::Proposal(proposal)) {
             state.ready = false;
@@ -112,8 +144,7 @@ impl App {
         }
         state.pending = Some(Pending {
             reference,
-            plan,
-            duplicate,
+            mutation,
             expires: Instant::now() + timeout + Duration::from_millis(150),
         });
         self.status = "Checking other applications…".into();
@@ -150,15 +181,13 @@ impl App {
                     if let Some(pending) = pending {
                         match result.verdict {
                             PreflightVerdict::Safe | PreflightVerdict::NoParticipants => {
-                                if let Err(error) = self.apply_coordinated_rename(
-                                    pending.plan,
-                                    pending.duplicate,
-                                    Some(&pending.reference),
-                                ) {
+                                if let Err(error) = self
+                                    .execute_coordinated(pending.mutation, Some(&pending.reference))
+                                {
                                     self.status = format!("Rename failed: {error}");
                                 }
                             }
-                            verdict => self.abort_coordinated_rename(pending.reference, verdict),
+                            verdict => self.abort_coordinated(pending, verdict),
                         }
                     }
                     changed = true;
@@ -182,8 +211,8 @@ impl App {
                         .as_mut()
                         .and_then(|state| state.pending.take())
                     {
-                        self.abort_coordinated_rename(
-                            pending.reference,
+                        self.abort_coordinated(
+                            pending,
                             PreflightVerdict::PeerDisconnected {
                                 connection_id: ConnectionId::new("broker"),
                             },
@@ -205,8 +234,8 @@ impl App {
                             None
                         }
                     }) {
-                        self.abort_coordinated_rename(
-                            pending.reference,
+                        self.abort_coordinated(
+                            pending,
                             PreflightVerdict::TimedOut {
                                 connection_id: ConnectionId::new("broker"),
                             },
@@ -230,8 +259,8 @@ impl App {
                 .as_mut()
                 .and_then(|state| state.pending.take())
         {
-            self.abort_coordinated_rename(
-                pending.reference,
+            self.abort_coordinated(
+                pending,
                 PreflightVerdict::TimedOut {
                     connection_id: ConnectionId::new("broker"),
                 },
@@ -241,7 +270,7 @@ impl App {
         self.flush_coordination_outcomes();
         changed
     }
-    fn abort_coordinated_rename(&mut self, reference: OperationRef, verdict: PreflightVerdict) {
+    fn abort_coordinated(&mut self, pending: Pending, verdict: PreflightVerdict) {
         let (reason, visible) = match verdict {
             PreflightVerdict::Unsafe {
                 connection_id,
@@ -291,10 +320,46 @@ impl App {
             ),
             PreflightVerdict::Safe | PreflightVerdict::NoParticipants => unreachable!(),
         };
-        self.terminal(&reference, TerminalStatus::Aborted, Some(reason.clone()));
+        self.terminal(
+            &pending.reference,
+            TerminalStatus::Aborted,
+            Some(reason.clone()),
+        );
         self.status = format!("Rename cancelled: {reason}");
-        if let Some(overlay) = self.file_operations.rename_overlay_mut() {
-            overlay.error = Some(visible);
+        match pending.mutation {
+            PendingMutation::Rename { .. } => {
+                if let Some(overlay) = self.file_operations.rename_overlay_mut() {
+                    overlay.error = Some(visible);
+                }
+            }
+            PendingMutation::BulkRename { editor: true, .. } => {
+                if let Some(overlay) = self.file_operations.editor_rename_confirm_overlay_mut() {
+                    overlay.error = Some(visible);
+                }
+            }
+            PendingMutation::BulkRename { editor: false, .. } => {
+                if let Some(overlay) = self.file_operations.bulk_rename_overlay_mut() {
+                    let cursor = overlay.cursor_line;
+                    if let Some(error) = overlay.line_errors.get_mut(cursor) {
+                        *error = Some(visible);
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_coordinated(
+        &mut self,
+        mutation: PendingMutation,
+        reference: Option<&OperationRef>,
+    ) -> anyhow::Result<()> {
+        match mutation {
+            PendingMutation::Rename { plan, duplicate } => {
+                self.apply_coordinated_rename(plan, duplicate, reference)
+            }
+            PendingMutation::BulkRename { plan, editor } => {
+                self.apply_coordinated_bulk_rename(plan, editor, reference)
+            }
         }
     }
 
@@ -357,6 +422,84 @@ impl App {
             refresh_search: false,
             completion: DirectoryLoadCompletion::Status(status),
         })
+    }
+
+    fn apply_coordinated_bulk_rename(
+        &mut self,
+        plan: Vec<RenameOp>,
+        editor: bool,
+        reference: Option<&OperationRef>,
+    ) -> anyhow::Result<()> {
+        if (editor && !self.file_operations.editor_rename_confirm_is_open())
+            || (!editor && !self.file_operations.bulk_rename_is_open())
+        {
+            if let Some(reference) = reference {
+                self.terminal(
+                    reference,
+                    TerminalStatus::Aborted,
+                    Some("rename cancelled".into()),
+                );
+            }
+            self.status = "Rename cancelled".into();
+            return Ok(());
+        }
+        let result = if editor {
+            self.file_operations.apply_prepared_editor_rename(&plan)
+        } else {
+            self.file_operations.apply_prepared_bulk_rename(&plan)
+        };
+        match result {
+            Ok(mut completion) => {
+                if let Some(reference) = reference {
+                    for op in &plan {
+                        self.verified(
+                            reference,
+                            VerifiedItem::Rename {
+                                source: NativePath::new(op.old_path.clone())?,
+                                actual_destination: NativePath::new(op.new_path.clone())?,
+                                subtree: op.affects_subtree,
+                            },
+                        );
+                    }
+                    self.terminal(reference, TerminalStatus::Committed, None);
+                }
+                if self.coordination.as_ref().is_some_and(|state| !state.ready) {
+                    completion.status = format!("{}; {UNPROTECTED_WARNING}", completion.status);
+                }
+                self.apply_bulk_rename_completion(completion)
+            }
+            Err(error) => {
+                if let Some(reference) = reference {
+                    self.uncertain(reference);
+                    self.terminal(reference, TerminalStatus::Uncertain, Some(error.clone()));
+                }
+                if editor {
+                    if let Some(overlay) = self.file_operations.editor_rename_confirm_overlay_mut()
+                    {
+                        overlay.error = Some(error.clone());
+                    }
+                } else if let Some(overlay) = self.file_operations.bulk_rename_overlay_mut() {
+                    let cursor = overlay.cursor_line;
+                    if let Some(line) = overlay.line_errors.get_mut(cursor) {
+                        *line = Some(error.clone());
+                    }
+                }
+                self.status = error;
+                Ok(())
+            }
+        }
+    }
+
+    fn uncertain(&mut self, reference: &OperationRef) {
+        if let Some(state) = self.coordination.as_mut()
+            && !state
+                .pending_reconciliation
+                .contains(&reference.operation_id)
+        {
+            state
+                .pending_reconciliation
+                .push_back(reference.operation_id.clone());
+        }
     }
 
     fn terminal(

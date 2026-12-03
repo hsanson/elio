@@ -28,7 +28,7 @@ pub(crate) use copy_move::{
 };
 pub(crate) use copy_to_clipboard::CopyOverlay;
 pub(crate) use create::CreateOverlay;
-pub(crate) use editor_bulk_rename::{BulkRenameConfirmation, EditorRenameConfirmOverlay};
+pub(crate) use editor_bulk_rename::{BulkRenameCompletion, EditorRenameConfirmOverlay, RenameOp};
 #[cfg(unix)]
 pub(crate) use editor_bulk_rename::{
     BulkRenameEditorSession, EditorBulkRenameLaunch, EditorRenameReview,
