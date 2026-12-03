@@ -4,7 +4,6 @@ mod support;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-#[cfg(not(target_os = "freebsd"))]
 use std::os::unix::process::CommandExt;
 use std::{
     fs,
@@ -219,7 +218,6 @@ impl Tui {
                 0
             );
         }
-        #[cfg(not(target_os = "freebsd"))]
         let controlling_tty = unsafe { libc::dup(slave) };
         let slave_file = unsafe { fs::File::from_raw_fd(slave) };
         let stdout = slave_file.try_clone().unwrap();
@@ -248,7 +246,16 @@ impl Tui {
             .stdin(Stdio::from(slave_file))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::null());
-        // FreeBSD's virtualized PTY may reject a new controlling session; the slave is already stdio.
+        // FreeBSD's login_tty retries with the current session when setsid returns EPERM.
+        #[cfg(target_os = "freebsd")]
+        unsafe {
+            command.pre_exec(move || {
+                if libc::login_tty(controlling_tty) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         #[cfg(not(target_os = "freebsd"))]
         unsafe {
             command.pre_exec(move || {
@@ -267,10 +274,7 @@ impl Tui {
             });
         }
         let child = command.spawn().unwrap();
-        #[cfg(not(target_os = "freebsd"))]
-        unsafe {
-            libc::close(controlling_tty)
-        };
+        unsafe { libc::close(controlling_tty) };
         Self {
             child,
             input,
