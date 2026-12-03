@@ -752,3 +752,64 @@ fn departing_editor_aborts_trash_without_losing_its_retry_state() {
     assert_eq!(committed["status"], "committed");
     assert!(!source.exists(), "retry with no participants did not trash");
 }
+
+#[test]
+fn cancelling_a_live_preflight_never_executes_an_old_approval_after_retry() {
+    let fixture = Fixture::new();
+    fs::write(
+        &fixture.config,
+        "[coordination]\npreflight_timeout_ms = 4000\n",
+    )
+    .unwrap();
+    let mut peer = IpcClient::spawn(&fixture, "dirty-editor", &["preflight", "events"]);
+    let connection = connection_number(&peer.ready());
+    let directory = fixture.root.join("cancel-live");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("unsaved");
+    fs::write(&source, b"unsaved work").unwrap();
+    let mut tui = Tui::spawn(&fixture, &directory);
+    wait_for_tui_registration(&fixture, connection);
+
+    tui.send(b"D\r");
+    let first = peer.wait_for("proposal");
+    assert!(source.exists(), "operation started before preflight");
+    let mark = tui.mark();
+    tui.send(b"\x1b");
+    assert!(
+        tui.wait_for_text(mark, b"Delete permanently 1 selected file?"),
+        "cancelling the live request did not restore its confirmation"
+    );
+    tui.send(b"\r");
+    let retry = peer.wait_for("proposal");
+    assert_ne!(retry["request_id"], first["request_id"]);
+
+    peer.send(json!({
+        "version": 1,
+        "type": "preflight_reply",
+        "request_id": first["request_id"],
+        "decision": "safe",
+    }));
+    let cancelled = peer.wait_for("terminal_outcome");
+    assert_eq!(cancelled["request_id"], first["request_id"]);
+    assert_eq!(cancelled["status"], "aborted");
+    assert_eq!(cancelled["reason"], "cancelled by user");
+    assert!(
+        source.exists(),
+        "late approval executed a cancelled operation"
+    );
+
+    peer.send(json!({
+        "version": 1,
+        "type": "preflight_reply",
+        "request_id": retry["request_id"],
+        "decision": "safe",
+    }));
+    assert_eq!(
+        peer.wait_for("verified_event")["item"]["kind"],
+        "permanent_delete"
+    );
+    let committed = peer.wait_for("terminal_outcome");
+    assert_eq!(committed["request_id"], retry["request_id"]);
+    assert_eq!(committed["status"], "committed");
+    assert!(!source.exists());
+}

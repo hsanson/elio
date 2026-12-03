@@ -76,6 +76,7 @@ pub(crate) struct CoordinationState {
     next_id: u64,
     sequence: u64,
     pending: Option<Pending>,
+    cancelled: HashMap<RequestId, OperationRef>,
     awaiting_broker: Option<AwaitingBroker>,
     trash_jobs: HashMap<u64, OperationRef>,
     pending_reconciliation: VecDeque<(OperationId, Vec<NativePath>)>,
@@ -104,6 +105,7 @@ impl App {
             next_id: 0,
             sequence: 0,
             pending: None,
+            cancelled: HashMap::new(),
             awaiting_broker: None,
             trash_jobs: HashMap::new(),
             pending_reconciliation: VecDeque::new(),
@@ -128,6 +130,21 @@ impl App {
         };
         self.restore_unstarted(awaiting.mutation);
         self.status = "Operation cancelled while connecting to other applications".into();
+        true
+    }
+
+    pub(crate) fn cancel_pending_preflight(&mut self) -> bool {
+        let Some(state) = self.coordination.as_mut() else {
+            return false;
+        };
+        let Some(pending) = state.pending.take() else {
+            return false;
+        };
+        state
+            .cancelled
+            .insert(pending.reference.request_id.clone(), pending.reference);
+        self.restore_unstarted(pending.mutation);
+        self.status = "Operation cancelled while checking other applications".into();
         true
     }
 
@@ -329,17 +346,29 @@ impl App {
                     changed = true;
                 }
                 Notice::PreflightResult(result) => {
-                    let pending = self.coordination.as_mut().and_then(|state| {
-                        if state.pending.as_ref().is_some_and(|pending| {
-                            pending.reference.request_id == result.request_id
-                        }) {
-                            state.pending.take()
-                        } else {
-                            None
+                    let cancelled = self
+                        .coordination
+                        .as_mut()
+                        .and_then(|state| state.cancelled.remove(&result.request_id));
+                    if let Some(reference) = cancelled {
+                        self.terminal(
+                            &reference,
+                            TerminalStatus::Aborted,
+                            Some("cancelled by user".into()),
+                        );
+                    } else {
+                        let pending = self.coordination.as_mut().and_then(|state| {
+                            if state.pending.as_ref().is_some_and(|pending| {
+                                pending.reference.request_id == result.request_id
+                            }) {
+                                state.pending.take()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(pending) = pending {
+                            self.finish_preflight(pending, result.verdict);
                         }
-                    });
-                    if let Some(pending) = pending {
-                        self.finish_preflight(pending, result.verdict);
                     }
                     changed = true;
                 }
@@ -355,6 +384,7 @@ impl App {
                     if let Some(state) = self.coordination.as_mut() {
                         state.ready = false;
                         state.pending_terminals.clear();
+                        state.cancelled.clear();
                         state.pending_reconciliation.clear();
                     }
                     if let Some(pending) = self
