@@ -38,7 +38,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = support::temp_path("coordination-trash");
+        let root = support::temp_path("trash");
         #[cfg(target_os = "macos")]
         let root = PathBuf::from("/private/tmp").join(root.file_name().unwrap());
         let runtime = root.join("runtime");
