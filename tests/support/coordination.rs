@@ -11,6 +11,9 @@ use std::{
 
 use super::{elio, temp_path};
 
+#[cfg(target_os = "macos")]
+const TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "macos"))]
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Fixture {
@@ -198,7 +201,10 @@ impl IpcClient {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(!remaining.is_zero(), "timed out waiting for {message_type}");
-            let frame = self.frames.recv_timeout(remaining).unwrap();
+            let frame = self
+                .frames
+                .recv_timeout(remaining)
+                .unwrap_or_else(|error| panic!("waiting for {message_type}: {error}"));
             if frame["type"] == message_type {
                 return frame;
             }

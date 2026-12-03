@@ -171,7 +171,7 @@ fn cut_paste_move_relocates_a_parked_subtree_tab_and_publishes_one_directory_eve
     assert_eq!(
         events.len(),
         1,
-        "moving one directory must not publish child-by-child events"
+        "moving one directory must not publish child-by-child events; terminal={terminal}"
     );
     let event = &events[0];
     assert_eq!(event["item"]["kind"], "move");
