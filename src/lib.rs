@@ -11,6 +11,7 @@ mod archive;
 mod background_jobs;
 mod chooser;
 mod config;
+mod coordination;
 mod duplicate_finder;
 mod elevated_session;
 mod file_browser;
@@ -85,6 +86,23 @@ pub fn run_at(cwd: PathBuf) -> Result<()> {
 #[doc(hidden)]
 pub fn run_with_options(options: RunOptions) -> Result<()> {
     run_with_startup_options(options, None, false, None, None, None, None).map(|_| ())
+}
+
+/// Runs the versioned JSON-lines bridge for local editor integrations.
+#[doc(hidden)]
+pub fn run_coordination_cli() -> Result<()> {
+    coordination::run_cli()
+}
+#[doc(hidden)]
+pub fn run_coordination_relay() -> Result<()> {
+    #[cfg(unix)]
+    {
+        coordination::elevated::run_relay()
+    }
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!("invoking-user coordination relay is only available on Unix")
+    }
 }
 
 #[doc(hidden)]

@@ -43,8 +43,27 @@ impl App {
     }
 
     pub(crate) fn confirm_bulk_rename(&mut self) -> Result<()> {
-        let confirmation = self.file_operations.confirm_bulk_rename();
-        self.apply_bulk_rename_confirmation(confirmation)
+        let Some(plan) = self.file_operations.prepare_bulk_rename_plan() else {
+            return Ok(());
+        };
+        let targets = plan
+            .iter()
+            .map(|op| {
+                (
+                    op.source.clone(),
+                    Some(op.destination.clone()),
+                    op.affects_subtree,
+                )
+            })
+            .collect();
+        self.begin_coordinated(
+            crate::coordination::protocol::OperationKind::Rename,
+            targets,
+            crate::app::PendingMutation::BulkRename {
+                plan,
+                editor: false,
+            },
+        )
     }
 
     #[cfg(unix)]
@@ -114,22 +133,35 @@ impl App {
     }
 
     pub(crate) fn confirm_editor_rename(&mut self) -> Result<()> {
-        let confirmation = self.file_operations.confirm_editor_rename();
-        self.apply_bulk_rename_confirmation(confirmation)
-    }
-
-    fn apply_bulk_rename_confirmation(
-        &mut self,
-        confirmation: crate::file_operations::BulkRenameConfirmation,
-    ) -> Result<()> {
-        let completion = match confirmation {
-            crate::file_operations::BulkRenameConfirmation::None => return Ok(()),
-            crate::file_operations::BulkRenameConfirmation::Status(status) => {
+        let plan = match self.file_operations.prepare_editor_rename_plan() {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Ok(()),
+            Err(status) => {
                 self.status = status;
                 return Ok(());
             }
-            crate::file_operations::BulkRenameConfirmation::Applied(completion) => completion,
         };
+        let targets = plan
+            .iter()
+            .map(|op| {
+                (
+                    op.source.clone(),
+                    Some(op.destination.clone()),
+                    op.affects_subtree,
+                )
+            })
+            .collect();
+        self.begin_coordinated(
+            crate::coordination::protocol::OperationKind::Rename,
+            targets,
+            crate::app::PendingMutation::BulkRename { plan, editor: true },
+        )
+    }
+
+    pub(crate) fn apply_bulk_rename_completion(
+        &mut self,
+        completion: crate::file_operations::BulkRenameCompletion,
+    ) -> Result<()> {
         let reload_cwd = self
             .current_directory_escape_for_paths(&completion.changed_old_paths)
             .unwrap_or_else(|| self.file_browser.cwd.clone());
@@ -150,34 +182,53 @@ impl App {
     }
 
     pub(crate) fn confirm_rename(&mut self) -> Result<()> {
-        let Some((original_name, new_name)) = self.file_operations.prepare_rename_names() else {
+        let duplicate = self.duplicates_is_open();
+        let old_path = if duplicate {
+            let Some(path) = self.duplicate_focused_path() else {
+                self.file_operations.dismiss_rename();
+                return Ok(());
+            };
+            if crate::filesystem::is_in_recycle_bin(&path) {
+                self.file_operations.dismiss_rename();
+                self.status = "Cannot rename items from Trash".into();
+                return Ok(());
+            }
+            if path.file_name().and_then(|name| name.to_str())
+                != Some(self.file_operations.rename_original_name())
+            {
+                self.file_operations.dismiss_rename();
+                return Ok(());
+            }
+            Some(path)
+        } else {
+            self.file_browser
+                .entries
+                .iter()
+                .find(|entry| entry.name == self.file_operations.rename_original_name())
+                .map(|entry| entry.path.clone())
+        };
+        let cwd = if duplicate {
+            old_path
+                .as_ref()
+                .and_then(|path| path.parent())
+                .unwrap_or(&self.file_browser.cwd)
+                .to_path_buf()
+        } else {
+            self.file_browser.cwd.clone()
+        };
+        let Some(plan) = self.file_operations.prepare_rename_plan(&cwd, old_path) else {
             return Ok(());
         };
-        if self.duplicates_is_open() {
-            return self.confirm_duplicate_rename(original_name, new_name);
-        }
-        let old_path = self
-            .file_browser
-            .entries
-            .iter()
-            .find(|entry| entry.name == original_name)
-            .map(|entry| entry.path.clone());
-        let cwd = self.file_browser.cwd.clone();
-        let Some(completion) = self.file_operations.confirm_rename(&cwd, old_path) else {
-            return Ok(());
-        };
-        self.queue_directory_load(PendingDirectoryLoad {
-            token: 0,
-            target_cwd: cwd.clone(),
-            previous_cwd: cwd,
-            previous_selected_path: None,
-            previous_selection_name: None,
-            reselect_path: Some(completion.new_path),
-            history_mode: DirectoryHistoryMode::None,
-            refresh_search: false,
-            completion: DirectoryLoadCompletion::Status(completion.status),
-        })?;
-        Ok(())
+        let targets = vec![(
+            plan.source.clone(),
+            Some(plan.destination.clone()),
+            plan.affects_subtree,
+        )];
+        self.begin_coordinated(
+            crate::coordination::protocol::OperationKind::Rename,
+            targets,
+            crate::app::PendingMutation::Rename { plan, duplicate },
+        )
     }
 
     fn cancel_editor_rename_confirm(&mut self) {

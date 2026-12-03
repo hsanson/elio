@@ -1,5 +1,4 @@
 use super::FileOperationsState;
-use super::editor_bulk_rename::{BulkRenameConfirmation, confirm_bulk_rename_overlay};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -93,10 +92,6 @@ impl FileOperationsState {
                     .map(|name| r.root.as_deref().unwrap_or(cwd).join(name))
             })
             .unwrap_or_else(|| cwd.to_path_buf())
-    }
-
-    pub(crate) fn confirm_bulk_rename(&mut self) -> BulkRenameConfirmation {
-        confirm_bulk_rename_overlay(&mut self.bulk_rename)
     }
 }
 

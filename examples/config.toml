@@ -33,6 +33,11 @@
 # [portal]
 # terminal = "kitty"
 
+# Deadline for cooperative preflight replies before rename, move, trash, or
+# permanent delete. Range 100–60,000 ms; default 2,000 ms.
+# [coordination]
+# preflight_timeout_ms = 2000
+
 # Customize the Places pane. `entries` controls the pinned items in order;
 # `show_devices` keeps or hides the auto-detected Devices section.
 # Omit [places] entirely to keep the exact default sidebar.

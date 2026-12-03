@@ -7,6 +7,19 @@ mod recycle_bin;
 mod sort;
 mod trash_metadata;
 mod trash_restoration;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TrashCommit {
+    /// Source path whose removal was verified.
+    pub(crate) source: PathBuf,
+    /// Actual OS-trash destination when the backend can identify it uniquely.
+    /// Permanent deletion and backends without that capability leave this unset.
+    pub(crate) destination: Option<PathBuf>,
+    /// Whether the source was a directory, captured without following symlinks
+    /// before the operation changed the filesystem.
+    pub(crate) subtree: bool,
+}
 
 pub(crate) use directory_scanning::{
     DirectoryFingerprint, DirectorySnapshot, entry_from_path, load_directory_snapshot,

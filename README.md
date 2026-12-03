@@ -17,6 +17,7 @@ Snappy, batteries-included terminal file manager.
 - **Customizable places and devices** — pinned folders and auto-detected drives and mounts
 - **Quick actions** — Go-to, Open With, and copy-to-clipboard
 - **Trash management** — trash, restore, or permanently delete files
+- **Filesystem coordination** — sync instances and `elio ipc` tools; preflight-check renames, moves, trash, and deletion ([protocol](docs/coordination.md))
 - **Duplicate Finder** — find and safely manage files with identical contents
 - **Rich previews** — text, code, documents, archives, media, and more; see [Preview Coverage](#preview-coverage)
 - **Inline images** — rendered directly in supported terminals

@@ -216,17 +216,36 @@ pub(crate) struct ArchiveExtractBuild {
     pub(crate) password_request: Option<ArchiveExtractRequest>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PasteCommit {
+    /// Source path whose removal was verified.
+    pub(crate) source: PathBuf,
+    /// Actual planned destination whose presence was verified.
+    pub(crate) destination: PathBuf,
+    /// Whether the source was a directory, captured without following symlinks
+    /// before the operation changed the filesystem.
+    pub(crate) subtree: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct PasteBuild {
     pub(crate) token: u64,
     pub(crate) completed: usize,
     /// `true` on the final result; `false` on intermediate progress updates.
     pub(crate) done: bool,
+    pub(crate) stopped_early: bool,
     /// Populated only when `done = true`.
     pub(crate) status: Option<String>,
     /// Destination paths actually written by the completed paste/drop.
     pub(crate) destination_paths: Vec<PathBuf>,
+    /// Verified cut moves. Populated only when `done = true`.
+    pub(crate) committed: Vec<PasteCommit>,
+    /// Parent roots which may have changed but whose exact result could not be proven.
+    /// Populated only when `done = true`.
+    pub(crate) uncertain_roots: Vec<PathBuf>,
 }
+
+pub(crate) use crate::filesystem::TrashCommit;
 
 #[derive(Debug)]
 pub(crate) struct TrashBuild {
@@ -234,8 +253,14 @@ pub(crate) struct TrashBuild {
     pub(crate) completed: usize,
     /// `true` on the final result; `false` on intermediate progress updates.
     pub(crate) done: bool,
+    pub(crate) stopped_early: bool,
     /// Populated only when `done = true`.
     pub(crate) status: Option<String>,
+    /// Sources whose removal was verified. This is authoritative; `completed`
+    /// remains only for progress display.
+    pub(crate) committed: Vec<TrashCommit>,
+    /// Roots which may have changed but whose exact result could not be proven.
+    pub(crate) uncertain_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug)]

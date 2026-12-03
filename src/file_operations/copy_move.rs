@@ -1,5 +1,9 @@
 use super::FileOperationsState;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClipOp {
@@ -55,6 +59,8 @@ pub(crate) struct PasteRequest {
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) op: ClipOp,
     pub(crate) origin: PasteOrigin,
+    /// Frozen destinations for cuts, aligned with `paths`; no plan is needed for copies.
+    pub(crate) planned_destinations: Option<Vec<Option<PathBuf>>>,
 }
 
 pub(crate) struct PastePreparation {
@@ -169,6 +175,20 @@ impl FileOperationsState {
                 .queued_pastes
                 .front()
                 .map(|queued| queued.dest_dir.clone()),
+        }
+    }
+
+    pub(crate) fn abort_paste_preflight(&mut self, request: &PasteRequest) {
+        if !self.paste_job_is_current(request.token) {
+            return;
+        }
+        self.paste_progress = None;
+        self.paste_dest_dir = None;
+        if request.origin == PasteOrigin::Clipboard && self.clipboard.is_none() {
+            self.clipboard = Some(Clipboard {
+                paths: request.paths.clone(),
+                op: request.op,
+            });
         }
     }
 
@@ -354,21 +374,72 @@ impl FileOperationsState {
             origin: request.origin,
         });
         self.paste_dest_dir = Some(request.dest_dir.clone());
+        let planned_destinations = (request.op == ClipOp::Cut)
+            .then(|| plan_cut_destinations(&request.paths, &request.dest_dir));
         PasteRequest {
             token,
             dest_dir: request.dest_dir,
             paths: request.paths,
             op: request.op,
             origin: request.origin,
+            planned_destinations,
         }
     }
 }
 
-fn paste_would_copy_directory_into_itself(request: &QueuedPaste) -> bool {
-    request
-        .paths
+fn plan_cut_destinations(paths: &[PathBuf], dest_dir: &Path) -> Vec<Option<PathBuf>> {
+    let mut reserved = HashSet::with_capacity(paths.len());
+    paths
         .iter()
-        .any(|path| path.is_dir() && request.dest_dir.starts_with(path))
+        .map(|source| {
+            let name = source.file_name()?;
+            let natural = dest_dir.join(name);
+            if natural == *source {
+                return Some(natural);
+            }
+            let destination = unique_dest(dest_dir, name, Some(&reserved));
+            reserved.insert(destination.clone());
+            Some(destination)
+        })
+        .collect()
+}
+
+/// Choose a collision-free name without converting native filename bytes to UTF-8.
+pub(crate) fn unique_dest(
+    dir: &Path,
+    name: &OsStr,
+    reserved: Option<&HashSet<PathBuf>>,
+) -> PathBuf {
+    let available = |path: &Path| {
+        !path_entry_exists(path) && !reserved.is_some_and(|paths| paths.contains(path))
+    };
+    let natural = dir.join(name);
+    if available(&natural) {
+        return natural;
+    }
+    let base = Path::new(name);
+    let stem = base.file_stem().unwrap_or(name);
+    let extension = base.extension();
+    for index in 1u64.. {
+        let mut candidate = OsString::from(stem);
+        candidate.push(format!("_{index}"));
+        if let Some(extension) = extension {
+            candidate.push(".");
+            candidate.push(extension);
+        }
+        let path = dir.join(candidate);
+        if available(&path) {
+            return path;
+        }
+    }
+    unreachable!("exhausted all destination suffixes")
+}
+
+fn paste_would_copy_directory_into_itself(request: &QueuedPaste) -> bool {
+    request.paths.iter().any(|path| {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+            && request.dest_dir.starts_with(path)
+    })
 }
 
 /// Check for a directory entry without following a symbolic link. A dangling
