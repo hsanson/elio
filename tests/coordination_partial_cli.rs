@@ -400,21 +400,61 @@ fn broker_re_election_requires_fresh_ready_before_the_next_keyboard_operation() 
 }
 
 #[cfg(unix)]
+type RawStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type RawStream = fs::File;
+
 struct RawProducer {
-    input: std::os::unix::net::UnixStream,
-    output: std::io::BufReader<std::os::unix::net::UnixStream>,
+    input: RawStream,
+    output: std::io::BufReader<RawStream>,
 }
 
-#[cfg(unix)]
 impl RawProducer {
     fn connect(fixture: &Fixture, name: &str) -> Self {
-        use std::os::unix::net::UnixStream;
+        #[cfg(unix)]
+        let input = {
+            use std::os::unix::net::UnixStream;
 
-        let input =
-            UnixStream::connect(fixture.runtime().join("elio/coordination/broker.sock")).unwrap();
-        input
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+            let input =
+                UnixStream::connect(fixture.runtime().join("elio/coordination/broker.sock"))
+                    .unwrap();
+            input
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            input
+        };
+        #[cfg(windows)]
+        let input = {
+            use std::io::Write as _;
+
+            let result = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "failed to obtain Windows user SID");
+            let sid = String::from_utf8(result.stdout).unwrap();
+            let pipe = fixture.pipe_path(sid.trim());
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut input = loop {
+                match fs::OpenOptions::new().read(true).write(true).open(&pipe) {
+                    Ok(input) => break input,
+                    Err(error) => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "failed to connect to {pipe}: {error}"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            };
+            input.write_all(b"elio-ipc-v1\0").unwrap();
+            input
+        };
         let output = std::io::BufReader::new(input.try_clone().unwrap());
         let mut producer = Self { input, output };
         producer.send(json!({
@@ -454,14 +494,13 @@ impl RawProducer {
     }
 }
 
-#[cfg(unix)]
 impl Drop for RawProducer {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = self.input.shutdown(std::net::Shutdown::Both);
     }
 }
 
-#[cfg(unix)]
 fn injected_proposal(
     origin_id: &str,
     operation_id: &str,
@@ -485,7 +524,6 @@ fn injected_proposal(
     })
 }
 
-#[cfg(unix)]
 fn authorize_injected(producer: &mut RawProducer, observer: &mut IpcClient, proposal: Value) {
     producer.send(proposal.clone());
     let relayed = observer.wait_for("proposal");
@@ -496,7 +534,6 @@ fn authorize_injected(producer: &mut RawProducer, observer: &mut IpcClient, prop
     assert_eq!(result["verdict"]["kind"], "safe");
 }
 
-#[cfg(unix)]
 fn send_injected_terminal(producer: &mut RawProducer, origin_id: &str, operation_id: &str) {
     producer.send(json!({
         "version": 1,
@@ -509,7 +546,6 @@ fn send_injected_terminal(producer: &mut RawProducer, origin_id: &str, operation
     }));
 }
 
-#[cfg(unix)]
 #[test]
 fn duplicate_is_ignored_after_re_election_and_sequence_gap_rescans_instead_of_navigating() {
     let fixture = Fixture::new();
