@@ -46,6 +46,18 @@ fn wait_for_path(path: &std::path::Path) {
     assert!(path.exists(), "{} was not created", path.display());
 }
 
+fn cut_current_into_destination(tui: &mut Tui) {
+    tui.send(b"x");
+    assert!(tui.wait_for_screen_text(0, "1 cut", TIMEOUT));
+    tui.send(b"h");
+    assert!(tui.wait_for_screen_text(0, "destination", TIMEOUT));
+    tui.send(b"k");
+    let entered_mark = tui.mark();
+    tui.send(b"l");
+    assert!(tui.wait_for_screen_text(entered_mark, "stay", TIMEOUT));
+    tui.send(b"p");
+}
+
 #[test]
 fn rename_veto_names_the_peer_path_and_reason_then_safe_retry_commits() {
     let fixture = Fixture::new();
