@@ -509,8 +509,6 @@ mod conpty {
         };
         assert!(result >= 0, "CreatePseudoConsole failed: {result:#x}");
         let console = PseudoConsole(console);
-        drop(input_read);
-        drop(output_write);
 
         let mut attribute_bytes = 0;
         unsafe {
@@ -580,6 +578,8 @@ mod conpty {
             "CreateProcessW failed: {}",
             std::io::Error::last_os_error()
         );
+        drop(input_read);
+        drop(output_write);
         drop(Handle(info.hThread));
 
         (
