@@ -1,5 +1,5 @@
 use super::*;
-use crate::file_operations::{ClipOp, PasteOrigin};
+use crate::file_operations::{ClipOp, PasteOrigin, unique_dest};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -199,21 +199,21 @@ fn run_paste(
     // causes the first update to go through immediately.
     let mut last_progress_at: Option<Instant> = None;
 
-    for src in &request.paths {
+    for (index, src) in request.paths.iter().enumerate() {
         if cancelled.load(Ordering::Relaxed)
             || cancel_token.load(Ordering::Relaxed) == request.token
         {
             stopped_early = true;
             break;
         }
-        let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
+        let Some(native_name) = src.file_name() else {
             errors.push(format!("Cannot determine name for {}", src.display()));
             if !send_paste_progress(result_tx, request.token, completed, &mut last_progress_at) {
                 break;
             }
             continue;
         };
-
+        let file_name = native_name.to_string_lossy();
         if !path_entry_exists(src) {
             errors.push(format!("\"{}\" no longer exists", file_name));
             if !send_paste_progress(result_tx, request.token, completed, &mut last_progress_at) {
@@ -221,10 +221,8 @@ fn run_paste(
             }
             continue;
         }
-
-        // For cut: same-dir same-name is a no-op, not a move.
         if request.op == ClipOp::Cut {
-            let natural = request.dest_dir.join(file_name);
+            let natural = request.dest_dir.join(native_name);
             if natural == *src {
                 already_here += 1;
                 if !send_paste_progress(result_tx, request.token, completed, &mut last_progress_at)
@@ -234,8 +232,17 @@ fn run_paste(
                 continue;
             }
         }
-
-        let dest = unique_dest(&request.dest_dir, file_name);
+        let dest = if request.op == ClipOp::Cut {
+            request
+                .planned_destinations
+                .as_ref()
+                .and_then(|paths| paths.get(index))
+                .and_then(Option::as_ref)
+                .expect("cut destination planned before submission")
+                .clone()
+        } else {
+            unique_dest(&request.dest_dir, native_name, None)
+        };
 
         if source_contains_destination(src, &dest) {
             errors.push(format!("\"{}\" cannot be pasted into itself", file_name));
@@ -245,6 +252,16 @@ fn run_paste(
             continue;
         }
 
+        if request.op == ClipOp::Cut && path_entry_exists(&dest) {
+            errors.push(format!(
+                "\"{}\" destination changed after approval",
+                file_name
+            ));
+            if !send_paste_progress(result_tx, request.token, completed, &mut last_progress_at) {
+                break;
+            }
+            continue;
+        }
         let ok = match request.op {
             ClipOp::Yank => match copy_recursive(src, &dest, false) {
                 Ok(()) => true,
@@ -333,40 +350,6 @@ fn send_paste_progress(
     true
 }
 
-/// Return a destination path inside `dir` for an item named `name` that does
-/// not collide with any existing file.
-fn unique_dest(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !path_entry_exists(&first) {
-        return first;
-    }
-    let base = Path::new(name);
-    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-    let ext = base.extension().and_then(|s| s.to_str());
-    next_literal_dest(dir, stem, ext)
-}
-
-fn next_literal_dest(dir: &Path, stem: &str, ext: Option<&str>) -> PathBuf {
-    for i in 1u32.. {
-        let path = dir.join(format_copy_name(stem, ext, Some(i)));
-        if !path_entry_exists(&path) {
-            return path;
-        }
-    }
-    dir.join(format_copy_name(stem, ext, None))
-}
-
-fn format_copy_name(stem: &str, ext: Option<&str>, suffix: Option<u32>) -> String {
-    let name = match suffix {
-        Some(index) => format!("{stem}_{index}"),
-        None => stem.to_string(),
-    };
-    match ext {
-        Some(ext) => format!("{name}.{ext}"),
-        None => name,
-    }
-}
-
 /// Recursively copy `src` to `dest`.
 fn copy_recursive(src: &Path, dest: &Path, keep_symlinks: bool) -> anyhow::Result<()> {
     let metadata = fs::symlink_metadata(src)
@@ -407,7 +390,8 @@ fn copy_recursive(src: &Path, dest: &Path, keep_symlinks: bool) -> anyhow::Resul
 }
 
 fn source_contains_destination(src: &Path, dest: &Path) -> bool {
-    src.is_dir() && dest.starts_with(src)
+    fs::symlink_metadata(src).is_ok_and(|metadata| metadata.file_type().is_dir())
+        && dest.starts_with(src)
 }
 
 fn path_entry_exists(path: &Path) -> bool {

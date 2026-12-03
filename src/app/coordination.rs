@@ -10,7 +10,7 @@ use crate::{
         },
     },
     file_browser::{DirectoryHistoryMode, DirectoryLoadCompletion, PendingDirectoryLoad},
-    file_operations::{RenameOp, RenamePlan},
+    file_operations::{ClipOp, PasteRequest, RenameOp, RenamePlan},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -19,6 +19,7 @@ use std::{
 };
 const UNPROTECTED_WARNING: &str = "Coordination unavailable; other applications were not checked";
 
+#[derive(Clone)]
 struct OperationRef {
     operation_id: OperationId,
     request_id: RequestId,
@@ -27,6 +28,7 @@ struct OperationRef {
 enum PendingMutation {
     Rename { plan: RenamePlan, duplicate: bool },
     BulkRename { plan: Vec<RenameOp>, editor: bool },
+    Paste(PasteRequest),
 }
 
 struct Pending {
@@ -44,6 +46,7 @@ pub(crate) struct CoordinationState {
     sequence: u64,
     pending: Option<Pending>,
     pending_reconciliation: VecDeque<(OperationId, Vec<NativePath>)>,
+    paste_jobs: HashMap<u64, OperationRef>,
     pending_terminals: VecDeque<TerminalOutcome>,
 }
 
@@ -69,8 +72,15 @@ impl App {
             sequence: 0,
             pending: None,
             pending_reconciliation: VecDeque::new(),
+            paste_jobs: HashMap::new(),
             pending_terminals: VecDeque::new(),
         });
+    }
+
+    pub(crate) fn coordination_pending(&self) -> bool {
+        self.coordination
+            .as_ref()
+            .is_some_and(|state| state.pending.is_some())
     }
 
     pub(crate) fn begin_coordinated_rename(
@@ -83,7 +93,11 @@ impl App {
             proposed_destination: Some(NativePath::new(plan.destination.clone())?),
             subtree: plan.affects_subtree,
         }];
-        self.begin_coordinated(targets, PendingMutation::Rename { plan, duplicate })
+        self.begin_coordinated(
+            OperationKind::Rename,
+            targets,
+            PendingMutation::Rename { plan, duplicate },
+        )
     }
 
     pub(crate) fn begin_coordinated_bulk_rename(
@@ -104,11 +118,68 @@ impl App {
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        self.begin_coordinated(targets, PendingMutation::BulkRename { plan, editor })
+        self.begin_coordinated(
+            OperationKind::Rename,
+            targets,
+            PendingMutation::BulkRename { plan, editor },
+        )
+    }
+
+    pub(crate) fn begin_cut_or_copy_paste(&mut self, request: PasteRequest) -> anyhow::Result<()> {
+        if request.op != ClipOp::Cut {
+            return self.execute_coordinated(PendingMutation::Paste(request), None);
+        }
+        let mut targets = Vec::new();
+        for (source, destination) in request.paths.iter().zip(
+            request
+                .planned_destinations
+                .as_ref()
+                .expect("cut destinations were planned"),
+        ) {
+            let Some(destination) = destination else {
+                continue;
+            };
+            if source == destination {
+                continue;
+            }
+            let subtree = match std::fs::symlink_metadata(source) {
+                Ok(metadata) => metadata.file_type().is_dir(),
+                Err(error) => {
+                    self.file_operations.abort_paste_preflight(&request);
+                    self.status = format!(
+                        "Could not check {} before moving: {error}",
+                        source.display()
+                    );
+                    return Ok(());
+                }
+            };
+            let (Ok(source_path), Ok(destination_path)) = (
+                NativePath::new(source.clone()),
+                NativePath::new(destination.clone()),
+            ) else {
+                self.file_operations.abort_paste_preflight(&request);
+                self.status = "Move cancelled: coordination requires absolute native paths".into();
+                return Ok(());
+            };
+            targets.push(ProposalTarget {
+                source: source_path,
+                proposed_destination: Some(destination_path),
+                subtree,
+            });
+        }
+        if targets.is_empty() {
+            return self.execute_coordinated(PendingMutation::Paste(request), None);
+        }
+        self.begin_coordinated(
+            OperationKind::Move,
+            targets,
+            PendingMutation::Paste(request),
+        )
     }
 
     fn begin_coordinated(
         &mut self,
+        operation: OperationKind,
         targets: Vec<ProposalTarget>,
         mutation: PendingMutation,
     ) -> anyhow::Result<()> {
@@ -116,11 +187,16 @@ impl App {
             return self.execute_coordinated(mutation, None);
         };
         if state.pending.is_some() {
+            if let PendingMutation::Paste(request) = &mutation {
+                self.file_operations.abort_paste_preflight(request);
+            }
             self.status = "Waiting for another application's safety check".into();
             return Ok(());
         }
         if !state.ready {
-            return self.execute_coordinated(mutation, None);
+            self.execute_coordinated(mutation, None)?;
+            self.status = UNPROTECTED_WARNING.into();
+            return Ok(());
         }
         state.next_id += 1;
         let id = format!("{}-{}", state.origin_id.0, state.next_id);
@@ -134,12 +210,16 @@ impl App {
             operation_id: reference.operation_id.clone(),
             request_id: reference.request_id.clone(),
             deadline_ms: timeout.as_millis() as u64,
-            operation: OperationKind::Rename,
+            operation,
             targets,
         };
         if !state.client.send(WireMessage::Proposal(proposal)) {
             state.ready = false;
-            self.status = "Rename cancelled: coordination connection is overloaded or lost".into();
+            if let PendingMutation::Paste(request) = &mutation {
+                self.file_operations.abort_paste_preflight(request);
+            }
+            self.status =
+                "Operation cancelled: coordination connection is overloaded or lost".into();
             return Ok(());
         }
         state.pending = Some(Pending {
@@ -325,7 +405,11 @@ impl App {
             TerminalStatus::Aborted,
             Some(reason.clone()),
         );
-        self.status = format!("Rename cancelled: {reason}");
+        self.status = if matches!(pending.mutation, PendingMutation::Paste(_)) {
+            format!("Move cancelled: {visible}")
+        } else {
+            format!("Rename cancelled: {reason}")
+        };
         match pending.mutation {
             PendingMutation::Rename { .. } => {
                 if let Some(overlay) = self.file_operations.rename_overlay_mut() {
@@ -345,6 +429,7 @@ impl App {
                     }
                 }
             }
+            PendingMutation::Paste(request) => self.file_operations.abort_paste_preflight(&request),
         }
     }
 
@@ -359,6 +444,28 @@ impl App {
             }
             PendingMutation::BulkRename { plan, editor } => {
                 self.apply_coordinated_bulk_rename(plan, editor, reference)
+            }
+            PendingMutation::Paste(request) => {
+                if self.job_scheduler.submit_paste(request.clone()) {
+                    if let Some(reference) = reference {
+                        self.coordination
+                            .as_mut()
+                            .expect("preflight state exists")
+                            .paste_jobs
+                            .insert(request.token, reference.clone());
+                    }
+                } else {
+                    self.file_operations.abort_paste_preflight(&request);
+                    if let Some(reference) = reference {
+                        self.terminal(
+                            reference,
+                            TerminalStatus::Failed,
+                            Some("paste worker unavailable".into()),
+                        );
+                    }
+                    self.status = "Paste worker unavailable".into();
+                }
+                Ok(())
             }
         }
     }

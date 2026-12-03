@@ -24,7 +24,7 @@ pub(crate) use archive_extraction::{
 pub(crate) use bulk_rename::BulkRenameItem;
 pub(crate) use bulk_rename::BulkRenameOverlay;
 pub(crate) use copy_move::{
-    ClipOp, Clipboard, PasteOrigin, PasteProgress, PasteRequest, QueuedPaste,
+    ClipOp, Clipboard, PasteOrigin, PasteProgress, PasteRequest, QueuedPaste, unique_dest,
 };
 pub(crate) use copy_to_clipboard::CopyOverlay;
 pub(crate) use create::CreateOverlay;

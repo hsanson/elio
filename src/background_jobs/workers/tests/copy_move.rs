@@ -17,7 +17,10 @@ fn duplicate_plain_name_uses_underscore_suffixes() {
     let dir = temp_path("plain");
     fs::create_dir_all(&dir).expect("failed to create temp dir");
     fs::write(dir.join("example"), "data").expect("failed to write source");
-    assert_eq!(unique_dest(&dir, "example"), dir.join("example_1"));
+    assert_eq!(
+        unique_dest(&dir, "example".as_ref(), None),
+        dir.join("example_1")
+    );
     fs::remove_dir_all(&dir).expect("failed to remove temp dir");
 }
 
@@ -27,7 +30,10 @@ fn duplicate_original_skips_to_next_available_suffix() {
     fs::create_dir_all(&dir).expect("failed to create temp dir");
     fs::write(dir.join("example"), "base").expect("failed to write base file");
     fs::write(dir.join("example_1"), "copy").expect("failed to write suffixed file");
-    assert_eq!(unique_dest(&dir, "example"), dir.join("example_2"));
+    assert_eq!(
+        unique_dest(&dir, "example".as_ref(), None),
+        dir.join("example_2")
+    );
     fs::remove_dir_all(&dir).expect("failed to remove temp dir");
 }
 
@@ -36,7 +42,10 @@ fn duplicate_suffixed_name_stays_literal() {
     let dir = temp_path("nested-suffix");
     fs::create_dir_all(&dir).expect("failed to create temp dir");
     fs::write(dir.join("aur_1"), "report").expect("failed to write source");
-    assert_eq!(unique_dest(&dir, "aur_1"), dir.join("aur_1_1"));
+    assert_eq!(
+        unique_dest(&dir, "aur_1".as_ref(), None),
+        dir.join("aur_1_1")
+    );
     fs::remove_dir_all(&dir).expect("failed to remove temp dir");
 }
 
@@ -45,7 +54,10 @@ fn duplicate_suffixed_name_with_extension_stays_literal() {
     let dir = temp_path("nested-suffix-ext");
     fs::create_dir_all(&dir).expect("failed to create temp dir");
     fs::write(dir.join("aur_1.txt"), "copy").expect("failed to write source");
-    assert_eq!(unique_dest(&dir, "aur_1.txt"), dir.join("aur_1_1.txt"));
+    assert_eq!(
+        unique_dest(&dir, "aur_1.txt".as_ref(), None),
+        dir.join("aur_1_1.txt")
+    );
     fs::remove_dir_all(&dir).expect("failed to remove temp dir");
 }
 
