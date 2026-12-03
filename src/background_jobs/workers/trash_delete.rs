@@ -48,7 +48,6 @@ struct TrashState {
 }
 
 struct TrashRunResult {
-    completed: usize,
     committed: Vec<TrashCommit>,
     uncertain_roots: Vec<PathBuf>,
     errors: Vec<String>,
@@ -73,7 +72,6 @@ impl TrashPool {
             while let Some(request) = TrashShared::pop(&shared_worker) {
                 TrashShared::set_active(&shared_worker, true);
                 let TrashRunResult {
-                    completed,
                     committed,
                     uncertain_roots,
                     errors,
@@ -85,6 +83,7 @@ impl TrashPool {
                     &shared_worker.cancelled,
                     &shared_worker.cancel_token,
                 );
+                let completed = committed.len();
                 TrashShared::set_active(&shared_worker, false);
 
                 let verb = if request.permanent {
@@ -400,7 +399,6 @@ fn run_permanent_delete(
     }
 
     TrashRunResult {
-        completed: committed.len(),
         committed,
         uncertain_roots,
         errors,
@@ -684,7 +682,6 @@ fn run_trash_batch(
 ) -> TrashRunResult {
     if cancelled.load(Ordering::Relaxed) || cancel_token.load(Ordering::Relaxed) == request.token {
         return TrashRunResult {
-            completed: 0,
             committed: Vec::new(),
             uncertain_roots: Vec::new(),
             errors: Vec::new(),
@@ -698,7 +695,6 @@ fn run_trash_batch(
         .find_map(|target| validated_subtree(target).err())
     {
         return TrashRunResult {
-            completed: 0,
             committed: Vec::new(),
             uncertain_roots: Vec::new(),
             errors: vec![error],
@@ -732,7 +728,6 @@ fn run_trash_batch(
         } => (committed, uncertain_roots, vec![error], Vec::new()),
     };
     TrashRunResult {
-        completed: committed.len(),
         committed,
         uncertain_roots,
         errors,
@@ -763,7 +758,6 @@ fn trash_as_invoking_user(paths: &[&Path]) -> Option<TrashRunResult> {
     match crate::elevated_session::context() {
         InvocationContext::Normal | InvocationContext::RootSession => None,
         InvocationContext::ElevatedUnresolved => Some(TrashRunResult {
-            completed: 0,
             committed: Vec::new(),
             uncertain_roots: Vec::new(),
             errors: vec!["Could not resolve invoking user; nothing was trashed".to_string()],
@@ -776,15 +770,13 @@ fn trash_as_invoking_user(paths: &[&Path]) -> Option<TrashRunResult> {
                 crate::elevated_session::run_as_invoking_user(user, &Request::Trash(owned));
             Some(match response {
                 Ok(response) => TrashRunResult {
-                    completed: response.completed,
-                    committed: Vec::new(),
-                    uncertain_roots: paths.iter().map(|path| (*path).to_path_buf()).collect(),
+                    committed: response.committed,
+                    uncertain_roots: response.uncertain_roots,
                     errors: response.error.into_iter().collect(),
                     warnings: response.warning.into_iter().collect(),
                     stopped_early: false,
                 },
                 Err(error) => TrashRunResult {
-                    completed: 0,
                     committed: Vec::new(),
                     uncertain_roots: paths.iter().map(|path| (*path).to_path_buf()).collect(),
                     errors: vec![format!("Could not trash items: {error}")],
@@ -799,27 +791,24 @@ fn trash_as_invoking_user(paths: &[&Path]) -> Option<TrashRunResult> {
 #[cfg(unix)]
 pub(crate) fn run_user_trash_helper(paths: &[PathBuf]) -> crate::elevated_session::Response {
     let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
-    match trash_with_system_backend(&refs) {
-        TrashBatchBackendResult::Completed(committed) => crate::elevated_session::Response {
-            completed: committed.len(),
-            error: None,
-            warning: None,
-        },
+    let (committed, uncertain_roots, error, warning) = match trash_with_system_backend(&refs) {
+        TrashBatchBackendResult::Completed(committed) => (committed, Vec::new(), None, None),
         #[cfg(any(test, target_os = "macos"))]
         TrashBatchBackendResult::CompletedWithWarning { committed, warning } => {
-            crate::elevated_session::Response {
-                completed: committed.len(),
-                error: None,
-                warning: Some(warning),
-            }
+            (committed, Vec::new(), None, Some(warning))
         }
         TrashBatchBackendResult::Failed {
-            committed, error, ..
-        } => crate::elevated_session::Response {
-            completed: committed.len(),
-            error: Some(error),
-            warning: None,
-        },
+            committed,
+            uncertain_roots,
+            error,
+        } => (committed, uncertain_roots, Some(error), None),
+    };
+    crate::elevated_session::Response {
+        completed: committed.len(),
+        error,
+        warning,
+        committed,
+        uncertain_roots,
     }
 }
 
