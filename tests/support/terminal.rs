@@ -247,6 +247,11 @@ impl Tui {
         self.transcript.0.lock().unwrap().len()
     }
 
+    #[cfg(windows)]
+    pub fn screen_contains(&self, text: &str) -> bool {
+        TerminalScreen::from_output(&self.transcript.0.lock().unwrap()).contains(text)
+    }
+
     pub fn wait_for_screen_text(&self, mark: usize, text: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let (bytes, changed) = &*self.transcript;
