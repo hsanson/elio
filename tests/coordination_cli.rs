@@ -34,7 +34,7 @@ impl Fixture {
     fn new() -> Self {
         let root = support::temp_path("coordination");
         #[cfg(target_os = "macos")]
-        let root = PathBuf::from("/tmp").join(root.file_name().unwrap());
+        let root = PathBuf::from("/private/tmp").join(root.file_name().unwrap());
         let runtime = root.join("runtime");
         let config_home = root.join("config");
         let data_home = root.join("data");
@@ -1036,13 +1036,13 @@ mod unix_acceptance {
         let (events, ready) = register_client(&fixture, "no-peer-events", &["events"]);
         let mut last_connection = connection_number(&ready);
         let directory = fixture.operation_dir("no-safety-peer");
-        let source = directory.join("a");
-        let destination = directory.join("b");
+        let source = directory.join("abc");
+        let destination = directory.join("xyz");
         fs::write(&source, b"no safety peer").unwrap();
         let mut producer = launch_registered_tui(&fixture, &directory, &mut last_connection);
         assert!(
-            producer.wait_for_text(0, b"no safety peer", PROCESS_TIMEOUT),
-            "TUI never rendered the file preview: {:?}",
+            producer.wait_for_text(0, b"abc", PROCESS_TIMEOUT),
+            "TUI never rendered the source entry: {:?}",
             String::from_utf8_lossy(
                 &producer
                     .transcript
@@ -1051,7 +1051,7 @@ mod unix_acceptance {
                     .unwrap_or_else(|error| error.into_inner())
             )
         );
-        producer.send(b"r\x7fb\r");
+        producer.send(b"r\x7f\x7f\x7fxyz\r");
         let event = events.wait_for_type("verified_event", OPERATION_TIMEOUT);
         assert_eq!(event["item"]["source"], native_path(&source));
         assert_eq!(
@@ -1071,13 +1071,13 @@ mod unix_acceptance {
         fs::remove_dir_all(&fixture.runtime).unwrap();
         fs::write(&fixture.runtime, b"not a runtime directory").unwrap();
         let directory = fixture.operation_dir("unavailable-discovery");
-        let source = directory.join("a");
-        let destination = directory.join("b");
+        let source = directory.join("abc");
+        let destination = directory.join("xyz");
         fs::write(&source, b"unavailable broker").unwrap();
         let mut tui = TuiProcess::spawn(&fixture, &directory);
-        assert!(tui.wait_for_text(0, b"unavailable broker", PROCESS_TIMEOUT));
+        assert!(tui.wait_for_text(0, b"abc", PROCESS_TIMEOUT));
         let mark = tui.mark();
-        tui.send(b"r\x7fb\r");
+        tui.send(b"r\x7f\x7f\x7fxyz\r");
         assert!(
             tui.wait_for_text(mark, b"Coordination unavailable", PROCESS_TIMEOUT),
             "a mutation without broker discovery must warn rather than claim safety"
