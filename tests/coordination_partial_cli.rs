@@ -304,6 +304,11 @@ fn staged_delete_cleanup_failure_keeps_the_verified_original_removal() {
     let payload = blocked.join("payload");
     fs::create_dir_all(&blocked).unwrap();
     fs::write(&payload, b"left for startup cleanup").unwrap();
+    #[cfg(target_os = "macos")]
+    let cleanup = fixture
+        .root()
+        .join("home/Library/Application Support/elio/cleanup");
+    #[cfg(not(target_os = "macos"))]
     let cleanup = fixture.root().join("data/elio/cleanup");
     let _restore_source = RestorePermissions(blocked.clone());
     let _restore_staging = RestoreTreePermissions(cleanup.clone());
