@@ -150,34 +150,24 @@ impl App {
     }
 
     pub(crate) fn confirm_rename(&mut self) -> Result<()> {
-        let Some((original_name, new_name)) = self.file_operations.prepare_rename_names() else {
-            return Ok(());
-        };
         if self.duplicates_is_open() {
+            let Some((original_name, new_name)) = self.file_operations.prepare_rename_names()
+            else {
+                return Ok(());
+            };
             return self.confirm_duplicate_rename(original_name, new_name);
         }
         let old_path = self
             .file_browser
             .entries
             .iter()
-            .find(|entry| entry.name == original_name)
+            .find(|entry| entry.name == self.file_operations.rename_original_name())
             .map(|entry| entry.path.clone());
         let cwd = self.file_browser.cwd.clone();
-        let Some(completion) = self.file_operations.confirm_rename(&cwd, old_path) else {
+        let Some(plan) = self.file_operations.prepare_rename_plan(&cwd, old_path) else {
             return Ok(());
         };
-        self.queue_directory_load(PendingDirectoryLoad {
-            token: 0,
-            target_cwd: cwd.clone(),
-            previous_cwd: cwd,
-            previous_selected_path: None,
-            previous_selection_name: None,
-            reselect_path: Some(completion.new_path),
-            history_mode: DirectoryHistoryMode::None,
-            refresh_search: false,
-            completion: DirectoryLoadCompletion::Status(completion.status),
-        })?;
-        Ok(())
+        self.begin_coordinated_rename(plan)
     }
 
     fn cancel_editor_rename_confirm(&mut self) {

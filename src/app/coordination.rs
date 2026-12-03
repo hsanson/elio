@@ -3,20 +3,43 @@ use crate::{
     coordination::{
         client::{Client, Notice},
         path::NativePath,
-        protocol::{Capability, EventId, Hello, OriginId, VerifiedEvent, VerifiedItem},
+        protocol::{
+            Capability, ConnectionId, EventId, Hello, OperationId, OperationKind, OriginId,
+            PreflightVerdict, Proposal, ProposalTarget, Reconciliation, ReconciliationReason,
+            RequestId, TerminalOutcome, TerminalStatus, VerifiedEvent, VerifiedItem, WireMessage,
+        },
     },
     file_browser::{DirectoryHistoryMode, DirectoryLoadCompletion, PendingDirectoryLoad},
+    file_operations::RenamePlan,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+const UNPROTECTED_WARNING: &str = "Coordination unavailable; other applications were not checked";
+
+struct OperationRef {
+    operation_id: OperationId,
+    request_id: RequestId,
+}
+
+struct Pending {
+    reference: OperationRef,
+    plan: RenamePlan,
+    expires: Instant,
+}
 
 pub(crate) struct CoordinationState {
     client: Client,
     origin_id: OriginId,
     seen: HashMap<OriginId, (u64, EventId)>,
+    ready: bool,
+    next_id: u64,
+    sequence: u64,
+    pending: Option<Pending>,
+    pending_reconciliation: VecDeque<OperationId>,
+    pending_terminals: VecDeque<TerminalOutcome>,
 }
 
 impl App {
@@ -36,7 +59,59 @@ impl App {
             }),
             origin_id,
             seen: HashMap::new(),
+            ready: false,
+            next_id: 0,
+            sequence: 0,
+            pending: None,
+            pending_reconciliation: VecDeque::new(),
+            pending_terminals: VecDeque::new(),
         });
+    }
+
+    pub(crate) fn begin_coordinated_rename(&mut self, plan: RenamePlan) -> anyhow::Result<()> {
+        let Some(state) = self.coordination.as_mut() else {
+            return self.apply_coordinated_rename(plan, None);
+        };
+        if state.pending.is_some() {
+            self.status = "Waiting for another application's safety check".into();
+            return Ok(());
+        }
+        if !state.ready {
+            return self.apply_coordinated_rename(plan, None);
+        }
+        let source = NativePath::new(plan.source.clone())?;
+        let destination = NativePath::new(plan.destination.clone())?;
+        state.next_id += 1;
+        let id = format!("{}-{}", state.origin_id.0, state.next_id);
+        let reference = OperationRef {
+            operation_id: OperationId::new(id.clone()),
+            request_id: RequestId::new(id),
+        };
+        let timeout = crate::config::preflight_timeout();
+        let proposal = Proposal {
+            origin_id: state.origin_id.clone(),
+            operation_id: reference.operation_id.clone(),
+            request_id: reference.request_id.clone(),
+            deadline_ms: timeout.as_millis() as u64,
+            operation: OperationKind::Rename,
+            targets: vec![ProposalTarget {
+                source,
+                proposed_destination: Some(destination),
+                subtree: plan.affects_subtree,
+            }],
+        };
+        if !state.client.send(WireMessage::Proposal(proposal)) {
+            state.ready = false;
+            self.status = "Rename cancelled: coordination connection is overloaded or lost".into();
+            return Ok(());
+        }
+        state.pending = Some(Pending {
+            reference,
+            plan,
+            expires: Instant::now() + timeout + Duration::from_millis(150),
+        });
+        self.status = "Checking other applications…".into();
+        Ok(())
     }
 
     pub(crate) fn process_coordination_notifications(&mut self) -> bool {
@@ -47,8 +122,38 @@ impl App {
             .and_then(|state| state.client.try_recv())
         {
             match notice {
-                Notice::Ready(ready) if ready.reconciliation_required => {
-                    self.reconcile_coordination(&[]);
+                Notice::Ready(ready) => {
+                    if let Some(state) = self.coordination.as_mut() {
+                        state.ready = true;
+                    }
+                    if ready.reconciliation_required {
+                        self.reconcile_coordination(&[]);
+                    }
+                    changed = true;
+                }
+                Notice::PreflightResult(result) => {
+                    let pending = self.coordination.as_mut().and_then(|state| {
+                        if state.pending.as_ref().is_some_and(|pending| {
+                            pending.reference.request_id == result.request_id
+                        }) {
+                            state.pending.take()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(pending) = pending {
+                        match result.verdict {
+                            PreflightVerdict::Safe | PreflightVerdict::NoParticipants => {
+                                if let Err(error) = self.apply_coordinated_rename(
+                                    pending.plan,
+                                    Some(&pending.reference),
+                                ) {
+                                    self.status = format!("Rename failed: {error}");
+                                }
+                            }
+                            verdict => self.abort_coordinated_rename(pending.reference, verdict),
+                        }
+                    }
                     changed = true;
                 }
                 Notice::VerifiedEvent(event) => {
@@ -60,18 +165,254 @@ impl App {
                     changed = true;
                 }
                 Notice::Disconnected(_) => {
+                    if let Some(state) = self.coordination.as_mut() {
+                        state.ready = false;
+                        state.pending_terminals.clear();
+                        state.pending_reconciliation.clear();
+                    }
+                    if let Some(pending) = self
+                        .coordination
+                        .as_mut()
+                        .and_then(|state| state.pending.take())
+                    {
+                        self.abort_coordinated_rename(
+                            pending.reference,
+                            PreflightVerdict::PeerDisconnected {
+                                connection_id: ConnectionId::new("broker"),
+                            },
+                        );
+                    }
                     self.reconcile_coordination(&[]);
                     changed = true;
                 }
                 Notice::Error(error) => {
-                    self.status = format!("Coordination: {}", error.message);
+                    if let Some(pending) = self.coordination.as_mut().and_then(|state| {
+                        if error.request_id.as_ref().is_some_and(|request_id| {
+                            state
+                                .pending
+                                .as_ref()
+                                .is_some_and(|pending| pending.reference.request_id == *request_id)
+                        }) {
+                            state.pending.take()
+                        } else {
+                            None
+                        }
+                    }) {
+                        self.abort_coordinated_rename(
+                            pending.reference,
+                            PreflightVerdict::TimedOut {
+                                connection_id: ConnectionId::new("broker"),
+                            },
+                        );
+                    } else {
+                        self.status = format!("Coordination: {}", error.message);
+                    }
                     changed = true;
                 }
                 _ => {}
             }
         }
+        let expired = self
+            .coordination
+            .as_ref()
+            .and_then(|state| state.pending.as_ref())
+            .is_some_and(|pending| Instant::now() >= pending.expires);
+        if expired
+            && let Some(pending) = self
+                .coordination
+                .as_mut()
+                .and_then(|state| state.pending.take())
+        {
+            self.abort_coordinated_rename(
+                pending.reference,
+                PreflightVerdict::TimedOut {
+                    connection_id: ConnectionId::new("broker"),
+                },
+            );
+            changed = true;
+        }
+        self.flush_coordination_outcomes();
         changed
     }
+    fn abort_coordinated_rename(&mut self, reference: OperationRef, verdict: PreflightVerdict) {
+        let (reason, visible) = match verdict {
+            PreflightVerdict::Unsafe {
+                connection_id,
+                path,
+                reason,
+            } => (
+                format!(
+                    "peer {} reports {}: {reason}",
+                    connection_id.0,
+                    path.as_path().display()
+                ),
+                format!(
+                    "{}: {reason} ({})",
+                    connection_id.0,
+                    path.as_path()
+                        .file_name()
+                        .unwrap_or(path.as_path().as_os_str())
+                        .to_string_lossy()
+                ),
+            ),
+            PreflightVerdict::UnableToCheck {
+                connection_id,
+                path,
+                reason,
+            } => (
+                format!(
+                    "peer {} cannot check {}: {reason}",
+                    connection_id.0,
+                    path.as_path().display()
+                ),
+                format!(
+                    "{}: {reason} (cannot check {})",
+                    connection_id.0,
+                    path.as_path()
+                        .file_name()
+                        .unwrap_or(path.as_path().as_os_str())
+                        .to_string_lossy()
+                ),
+            ),
+            PreflightVerdict::TimedOut { connection_id } => (
+                format!("safety check timed out for peer {}", connection_id.0),
+                format!("Safety check timed out for peer {}", connection_id.0),
+            ),
+            PreflightVerdict::PeerDisconnected { connection_id } => (
+                format!("peer {} disconnected", connection_id.0),
+                format!("Peer {} disconnected", connection_id.0),
+            ),
+            PreflightVerdict::Safe | PreflightVerdict::NoParticipants => unreachable!(),
+        };
+        self.terminal(&reference, TerminalStatus::Aborted, Some(reason.clone()));
+        self.status = format!("Rename cancelled: {reason}");
+        if let Some(overlay) = self.file_operations.rename_overlay_mut() {
+            overlay.error = Some(visible);
+        }
+    }
+
+    fn apply_coordinated_rename(
+        &mut self,
+        plan: RenamePlan,
+        reference: Option<&OperationRef>,
+    ) -> anyhow::Result<()> {
+        if !self.file_operations.rename_is_open() {
+            if let Some(reference) = reference {
+                self.terminal(
+                    reference,
+                    TerminalStatus::Aborted,
+                    Some("rename cancelled".into()),
+                );
+            }
+            self.status = "Rename cancelled".into();
+            return Ok(());
+        }
+        let Some(completion) = self.file_operations.apply_rename_plan(&plan) else {
+            let reason = self.file_operations.rename_error().map(str::to_owned);
+            if let Some(reference) = reference {
+                self.terminal(reference, TerminalStatus::Failed, reason.clone());
+            }
+            self.status = reason.unwrap_or_else(|| "Rename changed; review and retry".into());
+            return Ok(());
+        };
+        if let Some(reference) = reference {
+            self.verified(
+                reference,
+                VerifiedItem::Rename {
+                    source: NativePath::new(plan.source)?,
+                    actual_destination: NativePath::new(plan.destination)?,
+                    subtree: plan.affects_subtree,
+                },
+            );
+            self.terminal(reference, TerminalStatus::Committed, None);
+        }
+        let status = if self.coordination.as_ref().is_some_and(|state| !state.ready) {
+            format!("{}; {UNPROTECTED_WARNING}", completion.status)
+        } else {
+            completion.status
+        };
+        let cwd = self.file_browser.cwd.clone();
+        self.queue_directory_load(PendingDirectoryLoad {
+            token: 0,
+            target_cwd: cwd.clone(),
+            previous_cwd: cwd,
+            previous_selected_path: None,
+            previous_selection_name: None,
+            reselect_path: Some(completion.new_path),
+            history_mode: DirectoryHistoryMode::None,
+            refresh_search: false,
+            completion: DirectoryLoadCompletion::Status(status),
+        })
+    }
+
+    fn terminal(
+        &mut self,
+        reference: &OperationRef,
+        status: TerminalStatus,
+        reason: Option<String>,
+    ) {
+        if let Some(state) = self.coordination.as_mut() {
+            state.pending_terminals.push_back(TerminalOutcome {
+                origin_id: state.origin_id.clone(),
+                operation_id: reference.operation_id.clone(),
+                request_id: reference.request_id.clone(),
+                status,
+                reason,
+            });
+        }
+    }
+
+    fn verified(&mut self, reference: &OperationRef, item: VerifiedItem) {
+        if let Some(state) = self.coordination.as_mut() {
+            state.sequence += 1;
+            let event_id = EventId::new(format!("{}-{}", state.origin_id.0, state.sequence));
+            if !state.client.send(WireMessage::VerifiedEvent(VerifiedEvent {
+                origin_id: state.origin_id.clone(),
+                operation_id: reference.operation_id.clone(),
+                event_id,
+                sequence: state.sequence,
+                item,
+            })) && !state
+                .pending_reconciliation
+                .contains(&reference.operation_id)
+            {
+                state
+                    .pending_reconciliation
+                    .push_back(reference.operation_id.clone());
+            }
+        }
+    }
+
+    fn flush_coordination_outcomes(&mut self) {
+        let Some(state) = self.coordination.as_mut().filter(|state| state.ready) else {
+            return;
+        };
+        while let Some(operation_id) = state.pending_reconciliation.front() {
+            if !state
+                .client
+                .send(WireMessage::Reconciliation(Reconciliation {
+                    reason: ReconciliationReason::UncertainOutcome {
+                        origin_id: state.origin_id.clone(),
+                        operation_id: operation_id.clone(),
+                    },
+                    roots: Vec::new(),
+                }))
+            {
+                return;
+            }
+            state.pending_reconciliation.pop_front();
+        }
+        while let Some(outcome) = state.pending_terminals.front() {
+            if !state
+                .client
+                .send(WireMessage::TerminalOutcome(outcome.clone()))
+            {
+                return;
+            }
+            state.pending_terminals.pop_front();
+        }
+    }
+
     fn apply_coordination_event(&mut self, event: VerifiedEvent) {
         let (duplicate, reconcile) = {
             let Some(state) = self.coordination.as_mut() else {

@@ -34,7 +34,7 @@ pub(crate) use editor_bulk_rename::{
     BulkRenameEditorSession, EditorBulkRenameLaunch, EditorRenameReview,
 };
 pub(crate) use file_operations_state::FileOperationsState;
-pub(crate) use rename::RenameOverlay;
+pub(crate) use rename::{RenameOverlay, RenamePlan};
 pub(crate) use restore::{RestoreConfirmation, RestoreOverlay, RestoreProgress, RestoreRequest};
 #[cfg(unix)]
 pub(crate) use trash_delete::likely_cross_device_trash;
