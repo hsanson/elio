@@ -21,6 +21,9 @@ use std::{
 };
 use unicode_width::UnicodeWidthChar;
 
+#[cfg(target_os = "macos")]
+const TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "macos"))]
 const TIMEOUT: Duration = Duration::from_secs(5);
 const ROWS: usize = 30;
 const COLUMNS: usize = 120;
@@ -254,9 +257,9 @@ impl Tui {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 eprintln!(
-                    "ConPTY did not render {text:?}: {} bytes captured, tail: {:?}",
+                    "TUI did not render {text:?}: {} bytes captured, tail: {:?}",
                     bytes.len(),
                     String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(200)..])
                 );

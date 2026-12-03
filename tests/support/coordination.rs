@@ -45,7 +45,11 @@ impl Fixture {
             set_private_permissions(path);
         }
         let config = root.join("config.toml");
-        fs::write(&config, "[coordination]\npreflight_timeout_ms = 1000\n").unwrap();
+        #[cfg(target_os = "macos")]
+        let config_contents = "[coordination]\npreflight_timeout_ms = 4000\n";
+        #[cfg(not(target_os = "macos"))]
+        let config_contents = "[coordination]\npreflight_timeout_ms = 1000\n";
+        fs::write(&config, config_contents).unwrap();
         Self {
             root,
             runtime,

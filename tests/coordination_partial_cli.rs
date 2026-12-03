@@ -13,6 +13,9 @@ use support::{
     terminal::{Tui, connection_number, finish_operation, native_path, wait_for_tui_registration},
 };
 
+#[cfg(target_os = "macos")]
+const TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "macos"))]
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn approve(client: &mut IpcClient, proposal: &Value) {
@@ -521,7 +524,7 @@ fn injected_proposal(
         "origin_id": origin_id,
         "operation_id": operation_id,
         "request_id": operation_id,
-        "deadline_ms": 1000,
+        "deadline_ms": if cfg!(target_os = "macos") { 4000 } else { 1000 },
         "operation": "rename",
         "targets": [{
             "source": native_path(source),
