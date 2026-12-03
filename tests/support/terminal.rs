@@ -4,7 +4,7 @@ use super::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-#[cfg(all(unix, not(target_os = "freebsd")))]
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::{
     fs::File,
@@ -299,9 +299,7 @@ fn spawn_unix(fixture: &Fixture, directory: &Path) -> (Child, File, File) {
             0
         );
     }
-    #[cfg(not(target_os = "freebsd"))]
     let controlling_tty = unsafe { libc::dup(slave) };
-    #[cfg(not(target_os = "freebsd"))]
     assert!(controlling_tty >= 0);
     let slave_file = unsafe { File::from_raw_fd(slave) };
     let stdout = slave_file.try_clone().unwrap();
@@ -317,7 +315,15 @@ fn spawn_unix(fixture: &Fixture, directory: &Path) -> (Child, File, File) {
         .stdin(Stdio::from(slave_file))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::null());
-    // The slave PTY is already stdio; FreeBSD CI rejects claiming it as a controlling session.
+    #[cfg(target_os = "freebsd")]
+    unsafe {
+        command.pre_exec(move || {
+            if libc::login_tty(controlling_tty) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     #[cfg(not(target_os = "freebsd"))]
     unsafe {
         command.pre_exec(move || {
@@ -336,10 +342,7 @@ fn spawn_unix(fixture: &Fixture, directory: &Path) -> (Child, File, File) {
         });
     }
     let child = command.spawn().unwrap();
-    #[cfg(not(target_os = "freebsd"))]
-    unsafe {
-        libc::close(controlling_tty)
-    };
+    unsafe { libc::close(controlling_tty) };
     (child, input, master_file)
 }
 
