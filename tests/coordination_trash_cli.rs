@@ -4,12 +4,14 @@ mod support;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+#[cfg(not(target_os = "freebsd"))]
+use std::os::unix::process::CommandExt;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::{
         fd::FromRawFd,
-        unix::{ffi::OsStrExt, fs::PermissionsExt, process::CommandExt},
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -19,6 +21,9 @@ use std::{
 };
 use support::elio;
 
+#[cfg(target_os = "freebsd")]
+const TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "freebsd"))]
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Fixture {
@@ -214,6 +219,7 @@ impl Tui {
                 0
             );
         }
+        #[cfg(not(target_os = "freebsd"))]
         let controlling_tty = unsafe { libc::dup(slave) };
         let slave_file = unsafe { fs::File::from_raw_fd(slave) };
         let stdout = slave_file.try_clone().unwrap();
@@ -242,6 +248,8 @@ impl Tui {
             .stdin(Stdio::from(slave_file))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::null());
+        // FreeBSD's virtualized PTY may reject a new controlling session; the slave is already stdio.
+        #[cfg(not(target_os = "freebsd"))]
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() == -1 {
@@ -259,7 +267,10 @@ impl Tui {
             });
         }
         let child = command.spawn().unwrap();
-        unsafe { libc::close(controlling_tty) };
+        #[cfg(not(target_os = "freebsd"))]
+        unsafe {
+            libc::close(controlling_tty)
+        };
         Self {
             child,
             input,
@@ -641,10 +652,21 @@ fn elevated_private_directory_never_reaches_the_invoking_users_broker() {
     assert!(tui.wait_for_text(0, b"root-only"));
     wait_for_tui_registration(&fixture, first_connection);
     let mark = tui.mark();
-    tui.send(b"D\r");
+    tui.send(b"D");
+    assert!(
+        tui.wait_for_text(mark, b"Delete permanently 1 selected folder?"),
+        "root-only folder did not open the permanent-delete confirmation"
+    );
+    let mark = tui.mark();
+    tui.send(b"\r");
     assert!(
         tui.wait_for_text(mark, b"Coordination unavailable"),
-        "elevated operation did not display the degraded protection warning"
+        "elevated operation did not display the degraded protection warning; source_exists={}; output={}",
+        source.exists(),
+        String::from_utf8_lossy(&tui.transcript.0.lock().unwrap()[mark..])
+            .chars()
+            .take(1200)
+            .collect::<String>()
     );
     let deadline = Instant::now() + TIMEOUT;
     while source.exists() && Instant::now() < deadline {
