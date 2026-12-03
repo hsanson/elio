@@ -252,6 +252,12 @@ impl Tui {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                #[cfg(windows)]
+                eprintln!(
+                    "ConPTY did not render {text:?}: {} bytes captured, tail: {:?}",
+                    bytes.len(),
+                    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(200)..])
+                );
                 return false;
             }
             bytes = changed.wait_timeout(bytes, remaining).unwrap().0;
