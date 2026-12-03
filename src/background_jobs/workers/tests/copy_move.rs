@@ -353,7 +353,7 @@ fn copy_never_reports_move_outcomes() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn cut_symlink_uses_non_utf8_paths_without_following_its_target() {
     use std::os::unix::{ffi::OsStringExt, fs::symlink};

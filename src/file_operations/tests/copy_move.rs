@@ -179,7 +179,7 @@ fn external_drop_move_moves_file_to_current_directory() {
     fs::remove_dir_all(&dst_dir).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn move_preserves_non_utf8_filename() {
     use std::os::unix::ffi::OsStringExt;

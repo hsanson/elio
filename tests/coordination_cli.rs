@@ -33,6 +33,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = support::temp_path("coordination");
+        #[cfg(target_os = "macos")]
+        let root = PathBuf::from("/tmp").join(root.file_name().unwrap());
         let runtime = root.join("runtime");
         let config_home = root.join("config");
         let data_home = root.join("data");
@@ -954,15 +956,17 @@ mod unix_acceptance {
         tui.stop();
     }
 
-    fn exercise_non_utf8_permanent_delete(
+    fn exercise_permanent_delete(
         fixture: &Fixture,
         event_client: &IpcProcess,
         preflight: &mut IpcProcess,
         last_connection: &mut u64,
     ) {
-        use std::ffi::OsStr;
-        let directory = fixture.operation_dir("non-utf8-delete");
-        let source = directory.join(OsStr::from_bytes(b"delete-\xff"));
+        let directory = fixture.operation_dir("permanent-delete");
+        #[cfg(target_os = "macos")]
+        let source = directory.join("delete-me");
+        #[cfg(not(target_os = "macos"))]
+        let source = directory.join(std::ffi::OsStr::from_bytes(b"delete-\xff"));
         fs::write(&source, b"deleted by the TUI").unwrap();
         let mut tui = launch_registered_tui(fixture, &directory, last_connection);
         tui.send(b"D\r");
@@ -1036,6 +1040,17 @@ mod unix_acceptance {
         let destination = directory.join("b");
         fs::write(&source, b"no safety peer").unwrap();
         let mut producer = launch_registered_tui(&fixture, &directory, &mut last_connection);
+        assert!(
+            producer.wait_for_text(0, b"no safety peer", PROCESS_TIMEOUT),
+            "TUI never rendered the file preview: {:?}",
+            String::from_utf8_lossy(
+                &producer
+                    .transcript
+                    .0
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+            )
+        );
         producer.send(b"r\x7fb\r");
         let event = events.wait_for_type("verified_event", OPERATION_TIMEOUT);
         assert_eq!(event["item"]["source"], native_path(&source));
@@ -1119,7 +1134,7 @@ mod unix_acceptance {
             &mut preflight,
             &mut last_connection,
         );
-        exercise_non_utf8_permanent_delete(
+        exercise_permanent_delete(
             &fixture,
             &event_client,
             &mut preflight,

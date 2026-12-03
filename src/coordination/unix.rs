@@ -403,7 +403,7 @@ mod tests {
 
     impl TestDir {
         fn new(label: &str) -> Self {
-            let path = env::temp_dir().join(format!(
+            let path = Path::new("/tmp").join(format!(
                 "elio-coordination-{label}-{}-{}",
                 std::process::id(),
                 NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
