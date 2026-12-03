@@ -289,3 +289,98 @@ fn bulk_rename_converges_with_only_settled_source_and_destination_events() {
     assert_eq!(fs::read(first_destination).unwrap(), b"first");
     assert_eq!(fs::read(second_destination).unwrap(), b"second");
 }
+
+fn assert_directory_removal_converges(operation: &str, input: &[u8], source_name: &str) {
+    let fixture = Fixture::new();
+    let mut observer = IpcClient::spawn(
+        &fixture,
+        &format!("ui-{operation}-observer"),
+        &["preflight", "events"],
+    );
+    let mut last_connection = connection_number(&observer.ready());
+    let directory = fixture.root().join(format!("{operation}-workspace"));
+    let source = directory.join(source_name);
+    let descendant = source.join("nested/descendant.txt");
+    let parent_marker = directory.join("remaining-parent-marker.txt");
+    fs::create_dir_all(descendant.parent().unwrap()).unwrap();
+    fs::write(&descendant, b"descendant").unwrap();
+    fs::write(&parent_marker, b"remaining").unwrap();
+
+    let mut first = Tui::spawn(&fixture, &directory);
+    last_connection = wait_for_tui_registration(&fixture, last_connection);
+    let second = Tui::spawn(&fixture, descendant.parent().unwrap());
+    wait_for_tui_registration(&fixture, last_connection);
+    assert!(first.wait_for_screen_text(0, source_name, TIMEOUT));
+    assert!(second.wait_for_screen_text(0, "descendant.txt", TIMEOUT));
+
+    let second_mark = second.mark();
+    first.send(input);
+    let proposal = observer.wait_for("proposal");
+    assert_eq!(proposal["operation"], operation);
+    let targets = proposal["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["source"], native_path(&source));
+    assert!(targets[0]["proposed_destination"].is_null());
+    assert_eq!(targets[0]["subtree"], true);
+    let started = Instant::now();
+    approve(&mut observer, &proposal);
+
+    assert_visible_within(
+        &second,
+        second_mark,
+        "remaining-parent-marker.txt",
+        started,
+        "second UI did not escape the removed subtree within one second",
+    );
+
+    let (events, terminal) = finish_operation(&observer, &proposal["operation_id"]);
+    assert_eq!(
+        events.len(),
+        1,
+        "{operation} of one directory must not publish child-by-child events"
+    );
+    let event = &events[0];
+    assert_eq!(event["item"]["kind"], operation);
+    assert_eq!(event["item"]["source"], native_path(&source));
+    assert_eq!(event["item"]["subtree"], true);
+    if operation == "trash" {
+        #[cfg(target_os = "macos")]
+        if !event["item"]["actual_destination"].is_null() {
+            let expected = fixture
+                .root()
+                .join("home/.Trash")
+                .join(source.file_name().unwrap());
+            assert_eq!(
+                event["item"]["actual_destination"],
+                native_path(&expected),
+                "trash event fabricated a destination instead of reporting the correlated entry"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            event["item"]["actual_destination"].is_null(),
+            "a backend without destination correlation must not invent one"
+        );
+    } else {
+        assert!(
+            event["item"]["actual_destination"].is_null(),
+            "permanent delete must not publish a destination"
+        );
+    }
+    assert_committed_operation(&proposal, &events, &terminal);
+    assert!(!source.exists());
+}
+
+#[test]
+fn os_trash_converges_from_one_subtree_event_without_a_fabricated_destination() {
+    assert_directory_removal_converges("trash", b"d\r", "a-trashed-directory");
+}
+
+#[test]
+fn permanent_delete_converges_from_exactly_one_subtree_event() {
+    assert_directory_removal_converges(
+        "permanent_delete",
+        b"D\r",
+        "a-permanently-deleted-directory",
+    );
+}
