@@ -456,3 +456,45 @@ fn permanent_delete_publishes_the_verified_source_after_removal() {
     assert_eq!(terminal["status"], "committed");
     assert_eq!(terminal["operation_id"], proposal["operation_id"]);
 }
+
+#[test]
+fn os_trash_publishes_only_the_verified_source() {
+    let fixture = Fixture::new();
+    let mut observer =
+        IpcClient::spawn(&fixture, "trash-outcome-observer", &["preflight", "events"]);
+    let first_connection = connection_number(&observer.ready());
+    let directory = fixture.root.join("verified-trash");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("trash-me");
+    fs::write(&source, b"trash me").unwrap();
+    let mut tui = Tui::spawn(&fixture, &directory);
+    wait_for_tui_registration(&fixture, first_connection);
+
+    tui.send(b"d\r");
+    let proposal = observer.wait_for("proposal");
+    observer.send(json!({
+        "version": 1,
+        "type": "preflight_reply",
+        "request_id": proposal["request_id"],
+        "decision": "safe",
+    }));
+    let event = observer.wait_for("verified_event");
+
+    assert!(!source.exists());
+    assert_eq!(event["item"]["kind"], "trash");
+    assert_eq!(
+        event["item"]["source"],
+        json!({
+            "encoding": "unix_bytes",
+            "data": STANDARD.encode(source.as_os_str().as_bytes()),
+        })
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert!(
+        event["item"]["actual_destination"].is_null(),
+        "backend without a known destination must not invent one"
+    );
+    let terminal = observer.wait_for("terminal_outcome");
+    assert_eq!(terminal["status"], "committed");
+    assert_eq!(terminal["operation_id"], proposal["operation_id"]);
+}

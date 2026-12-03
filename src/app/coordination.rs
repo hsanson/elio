@@ -556,17 +556,15 @@ impl App {
         );
         if self.job_scheduler.submit_trash(request.clone()) {
             self.file_browser.selected_paths.clear();
-            if let Some(reference) =
-                reference.filter(|reference| reference.operation == OperationKind::PermanentDelete)
-            {
+            if let Some(reference) = reference {
                 self.coordination
                     .as_mut()
-                    .expect("coordinated delete has coordination state")
+                    .expect("coordinated trash has coordination state")
                     .trash_jobs
                     .insert(request.token, reference.clone());
             }
         } else {
-            self.file_operations.finish_trash_job(0);
+            self.file_operations.finish_trash_job(&[]);
             self.file_operations.restore_trash_overlay(saved_overlay);
             if let Some(reference) = reference {
                 self.terminal(
@@ -730,13 +728,24 @@ impl App {
             return Ok(());
         };
         for committed in &build.committed {
-            self.verified(
-                &reference,
+            let source = NativePath::new(committed.source.clone())?;
+            let item = if reference.operation == OperationKind::PermanentDelete {
                 VerifiedItem::PermanentDelete {
-                    source: NativePath::new(committed.source.clone())?,
+                    source,
                     subtree: committed.subtree,
-                },
-            );
+                }
+            } else {
+                VerifiedItem::Trash {
+                    source,
+                    actual_destination: committed
+                        .destination
+                        .clone()
+                        .map(NativePath::new)
+                        .transpose()?,
+                    subtree: committed.subtree,
+                }
+            };
+            self.verified(&reference, item);
         }
         if !build.uncertain_roots.is_empty() {
             self.uncertain(&reference, &build.uncertain_roots)?;

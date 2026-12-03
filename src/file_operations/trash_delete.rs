@@ -205,19 +205,27 @@ impl FileOperationsState {
         }
     }
 
-    pub(crate) fn finish_trash_job(&mut self, completed: usize) -> TrashJobCompletion {
+    pub(crate) fn finish_trash_job(
+        &mut self,
+        committed: &[crate::filesystem::TrashCommit],
+    ) -> TrashJobCompletion {
         let progress = self.trash_progress.take();
+        let all_confirmed = progress
+            .as_ref()
+            .is_some_and(|progress| committed.len() == progress.total);
         let duplicate_targets = progress
             .as_ref()
-            .and_then(|progress| {
-                (completed == progress.total).then(|| progress.duplicate_targets.clone())
+            .and_then(|progress| progress.duplicate_targets.as_ref())
+            .map(|targets| {
+                targets
+                    .iter()
+                    .filter(|path| committed.iter().any(|item| item.source == **path))
+                    .cloned()
+                    .collect::<Vec<_>>()
             })
-            .flatten();
-        let next_selection = progress.and_then(|progress| {
-            (completed == progress.total)
-                .then_some(progress.next_selection)
-                .flatten()
-        });
+            .filter(|targets| !targets.is_empty());
+        let next_selection = progress
+            .and_then(|progress| all_confirmed.then_some(progress.next_selection).flatten());
         TrashJobCompletion {
             duplicate_targets,
             next_selection,

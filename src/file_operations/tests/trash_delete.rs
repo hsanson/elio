@@ -473,3 +473,35 @@ fn trash_preflight_does_not_treat_directory_symlink_as_subtree() {
     assert!(!target.is_dir);
     fs::remove_dir_all(root).expect("failed to remove temp root");
 }
+
+#[test]
+fn duplicate_completion_removes_only_confirmed_trash_sources() {
+    let root = temp_path("duplicate-confirmed-trash");
+    let first = root.join("first.txt");
+    let second = root.join("second.txt");
+    let targets = [&first, &second]
+        .into_iter()
+        .map(|path| crate::file_operations::TrashTarget {
+            path: path.clone(),
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            is_dir: false,
+        })
+        .collect();
+    let mut operations = crate::file_operations::FileOperationsState::default();
+    let overlay = crate::file_operations::TrashOverlay {
+        targets,
+        scroll: 0,
+        confirmed: true,
+        permanent: false,
+    };
+    operations.start_trash(overlay, root, Some(second), true);
+
+    let completion = operations.finish_trash_job(&[crate::filesystem::TrashCommit {
+        source: first.clone(),
+        destination: None,
+        subtree: false,
+    }]);
+
+    assert_eq!(completion.duplicate_targets, Some(vec![first]));
+    assert!(completion.next_selection.is_none());
+}

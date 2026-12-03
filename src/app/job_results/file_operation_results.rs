@@ -149,10 +149,7 @@ impl App {
             return false;
         }
         if build.done {
-            // Only reposition the cursor when every target was actually removed. Cancelled or
-            // partially-failed operations leave some entries intact, so using the pre-computed
-            // survivor path would move the cursor away from entries that are still present.
-            let completion = self.file_operations.finish_trash_job(build.completed);
+            let completion = self.file_operations.finish_trash_job(&build.committed);
             let source_cwd = completion
                 .source_cwd
                 .unwrap_or_else(|| self.file_browser.cwd.clone());
