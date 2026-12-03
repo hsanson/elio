@@ -398,3 +398,254 @@ fn broker_re_election_requires_fresh_ready_before_the_next_keyboard_operation() 
     assert_eq!(fs::read(&after).unwrap(), b"survives broker replacement");
     assert!(tui.wait_for_screen_text(mark, "after", TIMEOUT));
 }
+
+#[cfg(unix)]
+struct RawProducer {
+    input: std::os::unix::net::UnixStream,
+    output: std::io::BufReader<std::os::unix::net::UnixStream>,
+}
+
+#[cfg(unix)]
+impl RawProducer {
+    fn connect(fixture: &Fixture, name: &str) -> Self {
+        use std::os::unix::net::UnixStream;
+
+        let input =
+            UnixStream::connect(fixture.runtime().join("elio/coordination/broker.sock")).unwrap();
+        input
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let output = std::io::BufReader::new(input.try_clone().unwrap());
+        let mut producer = Self { input, output };
+        producer.send(json!({
+            "version": 1,
+            "type": "hello",
+            "client_name": name,
+            "capabilities": [],
+        }));
+        producer.wait_for("ready");
+        producer
+    }
+
+    fn send(&mut self, frame: Value) {
+        use std::io::Write as _;
+
+        serde_json::to_writer(&mut self.input, &frame).unwrap();
+        self.input.write_all(b"\n").unwrap();
+        self.input.flush().unwrap();
+    }
+
+    fn wait_for(&mut self, message_type: &str) -> Value {
+        use std::io::BufRead as _;
+
+        loop {
+            let mut line = String::new();
+            let read = self
+                .output
+                .read_line(&mut line)
+                .unwrap_or_else(|error| panic!("waiting for {message_type}: {error}"));
+            assert_ne!(read, 0, "connection closed waiting for {message_type}");
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["type"] == message_type {
+                return frame;
+            }
+            assert_ne!(frame["type"], "error", "broker error: {frame}");
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawProducer {
+    fn drop(&mut self) {
+        let _ = self.input.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[cfg(unix)]
+fn injected_proposal(
+    origin_id: &str,
+    operation_id: &str,
+    source: &Path,
+    destination: &Path,
+    subtree: bool,
+) -> Value {
+    json!({
+        "version": 1,
+        "type": "proposal",
+        "origin_id": origin_id,
+        "operation_id": operation_id,
+        "request_id": operation_id,
+        "deadline_ms": 1000,
+        "operation": "rename",
+        "targets": [{
+            "source": native_path(source),
+            "proposed_destination": native_path(destination),
+            "subtree": subtree,
+        }],
+    })
+}
+
+#[cfg(unix)]
+fn authorize_injected(producer: &mut RawProducer, observer: &mut IpcClient, proposal: Value) {
+    producer.send(proposal.clone());
+    let relayed = observer.wait_for("proposal");
+    assert_eq!(relayed["request_id"], proposal["request_id"]);
+    approve(observer, &relayed);
+    let result = producer.wait_for("preflight_result");
+    assert_eq!(result["request_id"], proposal["request_id"]);
+    assert_eq!(result["verdict"]["kind"], "safe");
+}
+
+#[cfg(unix)]
+fn send_injected_terminal(producer: &mut RawProducer, origin_id: &str, operation_id: &str) {
+    producer.send(json!({
+        "version": 1,
+        "type": "terminal_outcome",
+        "origin_id": origin_id,
+        "operation_id": operation_id,
+        "request_id": operation_id,
+        "status": "committed",
+        "reason": null,
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn duplicate_is_ignored_after_re_election_and_sequence_gap_rescans_instead_of_navigating() {
+    let fixture = Fixture::new();
+    let mut broker = IpcClient::spawn(&fixture, "event-broker-host", &[]);
+    broker.ready();
+    let mut observer = IpcClient::spawn(&fixture, "event-observer", &["preflight", "events"]);
+    let connection = connection_number(&observer.ready());
+    let view = fixture.root().join("event-view");
+    let other = fixture.root().join("event-other");
+    fs::create_dir(&view).unwrap();
+    fs::create_dir(&other).unwrap();
+    let seed_source = view.join("a");
+    let seed_destination = view.join("b");
+    fs::write(&seed_source, b"seed").unwrap();
+    fs::write(other.join("other-marker"), b"other").unwrap();
+    let mut tui = Tui::spawn(&fixture, &view);
+    wait_for_tui_registration(&fixture, connection);
+    assert!(tui.wait_for_screen_text(0, "a", TIMEOUT));
+
+    let origin_id = "injected-origin";
+    let event_id = "stable-event";
+    let mut producer = RawProducer::connect(&fixture, "injected-producer");
+    authorize_injected(
+        &mut producer,
+        &mut observer,
+        injected_proposal(
+            origin_id,
+            "seed-operation",
+            &seed_source,
+            &seed_destination,
+            false,
+        ),
+    );
+    fs::rename(&seed_source, &seed_destination).unwrap();
+    producer.send(json!({
+        "version": 1,
+        "type": "verified_event",
+        "origin_id": origin_id,
+        "operation_id": "seed-operation",
+        "event_id": event_id,
+        "sequence": 1,
+        "item": {
+            "kind": "rename",
+            "source": native_path(&seed_source),
+            "actual_destination": native_path(&seed_destination),
+            "subtree": false,
+        },
+    }));
+    assert_eq!(observer.wait_for("verified_event")["event_id"], event_id);
+    send_injected_terminal(&mut producer, origin_id, "seed-operation");
+    observer.wait_for("terminal_outcome");
+    assert!(tui.wait_for_screen_text(0, "b", TIMEOUT));
+
+    broker.kill();
+    drop(producer);
+    let fresh = observer.ready();
+    assert_eq!(fresh["reconciliation_required"], true, "{fresh}");
+
+    let mark = tui.mark();
+    tui.send(b"r");
+    assert!(tui.wait_for_screen_text(mark, "Rename \"b\"", TIMEOUT));
+    tui.send(b"\x7fc\r");
+    let after_election = observer.wait_for("proposal");
+    approve(&mut observer, &after_election);
+    let (_, terminal) = finish_operation(&observer, &after_election["operation_id"]);
+    assert_eq!(terminal["status"], "committed");
+    fs::write(view.join("stay-marker"), b"stay").unwrap();
+    assert!(tui.wait_for_screen_text(mark, "stay-marker", TIMEOUT));
+
+    let mut producer = RawProducer::connect(&fixture, "reconnected-injected-producer");
+    authorize_injected(
+        &mut producer,
+        &mut observer,
+        injected_proposal(origin_id, "duplicate-operation", &view, &other, true),
+    );
+    let duplicate_mark = tui.mark();
+    producer.send(json!({
+        "version": 1,
+        "type": "verified_event",
+        "origin_id": origin_id,
+        "operation_id": "duplicate-operation",
+        "event_id": event_id,
+        "sequence": 1,
+        "item": {
+            "kind": "rename",
+            "source": native_path(&view),
+            "actual_destination": native_path(&other),
+            "subtree": true,
+        },
+    }));
+    assert_eq!(observer.wait_for("verified_event")["event_id"], event_id);
+    send_injected_terminal(&mut producer, origin_id, "duplicate-operation");
+    observer.wait_for("terminal_outcome");
+    assert!(
+        !tui.wait_for_screen_text(duplicate_mark, "other-marker", Duration::from_millis(500)),
+        "duplicate event was applied after broker history reset"
+    );
+
+    authorize_injected(
+        &mut producer,
+        &mut observer,
+        injected_proposal(origin_id, "gap-operation", &view, &other, true),
+    );
+    let gap_mark = tui.mark();
+    producer.send(json!({
+        "version": 1,
+        "type": "verified_event",
+        "origin_id": origin_id,
+        "operation_id": "gap-operation",
+        "event_id": "gap-event",
+        "sequence": 3,
+        "item": {
+            "kind": "rename",
+            "source": native_path(&view),
+            "actual_destination": native_path(&other),
+            "subtree": true,
+        },
+    }));
+    let reconciliation = observer.wait_for("reconciliation");
+    assert_eq!(reconciliation["reason"]["kind"], "sequence_gap");
+    assert_eq!(reconciliation["reason"]["origin_id"], origin_id);
+    assert_eq!(reconciliation["reason"]["expected_sequence"], 2);
+    assert_eq!(reconciliation["reason"]["received_sequence"], 3);
+    assert_eq!(reconciliation["roots"], json!([]));
+    assert_eq!(observer.wait_for("verified_event")["event_id"], "gap-event");
+    send_injected_terminal(&mut producer, origin_id, "gap-operation");
+    observer.wait_for("terminal_outcome");
+
+    assert!(
+        tui.wait_for_screen_text(gap_mark, "stay-marker", TIMEOUT),
+        "sequence gap did not visibly rescan the current directory"
+    );
+    assert!(
+        !tui.wait_for_screen_text(gap_mark, "other-marker", Duration::from_millis(300)),
+        "gapped event was applied as navigation instead of reconciled"
+    );
+    assert!(view.join("c").is_file());
+    assert!(other.join("other-marker").is_file());
+}
