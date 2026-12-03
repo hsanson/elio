@@ -342,3 +342,59 @@ fn staged_delete_cleanup_failure_keeps_the_verified_original_removal() {
     );
     assert!(tui.wait_for_screen_text(mark, "warning", TIMEOUT));
 }
+
+#[test]
+fn broker_re_election_requires_fresh_ready_before_the_next_keyboard_operation() {
+    let fixture = Fixture::new();
+    let mut broker = IpcClient::spawn(&fixture, "broker-host", &[]);
+    broker.ready();
+    let mut observer = IpcClient::spawn(&fixture, "re-election-observer", &["preflight", "events"]);
+    let connection = connection_number(&observer.ready());
+    let directory = fixture.root().join("broker-re-election");
+    fs::create_dir(&directory).unwrap();
+    let before = directory.join("before");
+    let first = directory.join("first");
+    let after = directory.join("after");
+    fs::write(&before, b"survives broker replacement").unwrap();
+    let mut tui = Tui::spawn(&fixture, &directory);
+    wait_for_tui_registration(&fixture, connection);
+    assert!(tui.wait_for_screen_text(0, "before", TIMEOUT));
+
+    let mark = tui.mark();
+    tui.send(b"r");
+    assert!(tui.wait_for_screen_text(mark, "Rename \"before\"", TIMEOUT));
+    tui.send(b"\x7f\x7f\x7f\x7f\x7f\x7ffirst\r");
+    let initial = observer.wait_for("proposal");
+    approve(&mut observer, &initial);
+    let (events, terminal) = finish_operation(&observer, &initial["operation_id"]);
+    assert_eq!(
+        (events.len(), &terminal["status"]),
+        (1, &json!("committed"))
+    );
+    assert!(tui.wait_for_screen_text(mark, "first", TIMEOUT));
+
+    broker.kill();
+    let fresh = observer.ready();
+    assert_eq!(fresh["reconciliation_required"], true, "{fresh}");
+
+    let mark = tui.mark();
+    tui.send(b"r");
+    assert!(tui.wait_for_screen_text(mark, "Rename \"first\"", TIMEOUT));
+    tui.send(b"\x7f\x7f\x7f\x7f\x7fafter\r");
+    let re_elected = observer.wait_for("proposal");
+    assert_ne!(re_elected["operation_id"], initial["operation_id"]);
+    assert_eq!(re_elected["targets"][0]["source"], native_path(&first));
+    assert_eq!(
+        re_elected["targets"][0]["proposed_destination"],
+        native_path(&after)
+    );
+    approve(&mut observer, &re_elected);
+    let (events, terminal) = finish_operation(&observer, &re_elected["operation_id"]);
+
+    assert_eq!(events.len(), 1);
+    assert_eq!(terminal["status"], "committed");
+    assert!(!before.exists());
+    assert!(!first.exists());
+    assert_eq!(fs::read(&after).unwrap(), b"survives broker replacement");
+    assert!(tui.wait_for_screen_text(mark, "after", TIMEOUT));
+}
