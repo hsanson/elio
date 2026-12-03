@@ -763,9 +763,23 @@ mod tests {
             Ok(_) => panic!("unauthenticated client was accepted"),
         }
 
-        let authenticated = open_client(&name, &owner_sid).unwrap();
+        let client = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match open_client(&name, &owner_sid) {
+                    Ok(stream) => break stream,
+                    Err(error)
+                        if error_code(&error) == Some(ERROR_PIPE_BUSY)
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("listener remained busy after timeout: {error}"),
+                }
+            }
+        });
         let accepted = listener.accept();
-        drop(authenticated);
+        drop(client.join().unwrap());
         match accepted {
             Ok(stream) => drop(stream),
             Err(error) => panic!("listener did not recover after timeout: {error}"),

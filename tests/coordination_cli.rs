@@ -324,6 +324,12 @@ mod unix_acceptance {
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
+            #[cfg(not(target_os = "linux"))]
+            let mut size = size;
+            #[cfg(target_os = "linux")]
+            let size_ptr = &size as *const _;
+            #[cfg(not(target_os = "linux"))]
+            let size_ptr = &mut size as *mut _;
             unsafe {
                 assert_eq!(
                     libc::openpty(
@@ -331,7 +337,7 @@ mod unix_acceptance {
                         &mut slave,
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
-                        &size,
+                        size_ptr,
                     ),
                     0,
                     "a PTY should be available for the real TUI"

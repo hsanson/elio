@@ -19,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+const UNPROTECTED_WARNING: &str = "Coordination unavailable; other applications were not checked";
 
 pub(crate) enum PendingMutation {
     Rename { plan: RenamePlan, duplicate: bool },
@@ -139,7 +140,7 @@ impl App {
         };
         if !state.ready {
             self.execute_coordinated(mutation, None)?;
-            self.status = "Coordination unavailable; other applications were not checked".into();
+            self.status = UNPROTECTED_WARNING.into();
             return Ok(());
         }
         let mut planned = Vec::with_capacity(targets.len());
@@ -352,6 +353,13 @@ impl App {
             PendingMutation::Rename { .. } | PendingMutation::BulkRename { .. } => {}
         }
     }
+    fn status_after_unprotected_operation(&self, status: String) -> String {
+        if self.coordination.as_ref().is_some_and(|state| !state.ready) {
+            format!("{status}; {UNPROTECTED_WARNING}")
+        } else {
+            status
+        }
+    }
 
     fn execute_coordinated(
         &mut self,
@@ -378,9 +386,10 @@ impl App {
                     );
                     self.terminal(reference, TerminalStatus::Committed, None);
                 }
+                let status = self.status_after_unprotected_operation(completion.status);
                 if duplicate {
                     self.apply_duplicate_rename_pairs(vec![(plan.source, plan.destination)]);
-                    self.status = completion.status;
+                    self.status = status;
                 } else {
                     let cwd = self.file_browser.cwd.clone();
                     self.queue_directory_load(PendingDirectoryLoad {
@@ -392,7 +401,7 @@ impl App {
                         reselect_path: Some(completion.new_path),
                         history_mode: DirectoryHistoryMode::None,
                         refresh_search: false,
-                        completion: DirectoryLoadCompletion::Status(completion.status),
+                        completion: DirectoryLoadCompletion::Status(status),
                     })?;
                 }
             }
@@ -419,6 +428,9 @@ impl App {
                             }
                             self.terminal(reference, TerminalStatus::Committed, None);
                         }
+                        let mut completion = completion;
+                        completion.status =
+                            self.status_after_unprotected_operation(completion.status);
                         self.apply_bulk_rename_completion(completion)?;
                     }
                     Err(failure) => {
