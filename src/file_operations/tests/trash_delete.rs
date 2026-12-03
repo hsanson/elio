@@ -432,3 +432,44 @@ fn esc_during_permanent_delete_clears_chip_immediately() {
     // root may or may not still contain gone.txt depending on the race.
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn failed_delete_preflight_keeps_overlay_and_selection() {
+    let root = temp_path("trash-preflight-missing");
+    fs::create_dir_all(&root).expect("failed to create temp root");
+    let target = root.join("vanished.txt");
+    fs::write(&target, "bye").expect("failed to write target");
+    let mut app = App::new_at(root.clone()).expect("failed to create app");
+    app.file_browser.selected_paths.insert(target.clone());
+    app.open_delete_permanently_prompt();
+    fs::remove_file(&target).expect("failed to remove target before confirmation");
+
+    app.confirm_trash()
+        .expect("preflight failure should be handled");
+
+    assert!(app.file_operations.trash_is_open());
+    assert!(app.file_browser.selected_paths.contains(&target));
+    assert!(
+        app.status_message()
+            .starts_with("Could not check vanished.txt before deletion:")
+    );
+
+    app.file_browser.directory_runtime.watch = None;
+    drop(app);
+    fs::remove_dir_all(root).expect("failed to remove temp root");
+}
+
+#[cfg(unix)]
+#[test]
+fn trash_preflight_does_not_treat_directory_symlink_as_subtree() {
+    let root = temp_path("trash-preflight-symlink");
+    let directory = root.join("directory");
+    let link = root.join("link");
+    fs::create_dir_all(&directory).expect("failed to create directory");
+    std::os::unix::fs::symlink(&directory, &link).expect("failed to create symlink");
+
+    let target = crate::file_operations::trash_target_from_path(link);
+
+    assert!(!target.is_dir);
+    fs::remove_dir_all(root).expect("failed to remove temp root");
+}

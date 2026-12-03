@@ -54,7 +54,8 @@ pub(crate) fn trash_target_from_path(path: PathBuf) -> TrashTarget {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| path.display().to_string());
-    let is_dir = path.is_dir();
+    let is_dir =
+        std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir());
     TrashTarget { path, name, is_dir }
 }
 
@@ -118,6 +119,10 @@ impl FileOperationsState {
 
     pub(crate) fn dismiss_trash(&mut self) {
         self.trash = None;
+    }
+
+    pub(crate) fn restore_trash_overlay(&mut self, overlay: TrashOverlay) {
+        self.trash = Some(overlay);
     }
 
     pub(crate) fn open_trash_prompt(&mut self, targets: Vec<TrashTarget>, permanent: bool) {
