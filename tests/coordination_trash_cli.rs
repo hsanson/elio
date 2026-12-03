@@ -420,7 +420,12 @@ fn unavailable_coordination_keeps_local_delete_usable() {
     let mut tui = Tui::spawn(&fixture, &directory);
     thread::sleep(Duration::from_millis(250));
 
+    let mark = tui.mark();
     tui.send(b"D\r");
+    assert!(
+        tui.wait_for_text(mark, b"Coordination unavailable"),
+        "unprotected local delete did not warn about missing discovery"
+    );
     let deadline = Instant::now() + TIMEOUT;
     while source.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
@@ -663,4 +668,87 @@ fn elevated_private_directory_never_reaches_the_invoking_users_broker() {
         );
     }
     tui.send(b"q");
+}
+
+#[test]
+fn missing_preflight_reply_aborts_delete_and_preserves_confirmation_for_safe_retry() {
+    let fixture = Fixture::new();
+    fs::write(
+        &fixture.config,
+        "[coordination]\npreflight_timeout_ms = 500\n",
+    )
+    .unwrap();
+    let mut peer = IpcClient::spawn(&fixture, "unresponsive-editor", &["preflight", "events"]);
+    let connection = connection_number(&peer.ready());
+    let directory = fixture.root.join("missing-reply");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("unsaved");
+    fs::write(&source, b"unsaved work").unwrap();
+    let mut tui = Tui::spawn(&fixture, &directory);
+    wait_for_tui_registration(&fixture, connection);
+
+    let mark = tui.mark();
+    tui.send(b"D\r");
+    let proposal = peer.wait_for("proposal");
+    assert_eq!(proposal["operation"], "permanent_delete");
+    assert!(source.exists(), "delete started without the editor's reply");
+    let aborted = peer.wait_for("terminal_outcome");
+    assert_eq!(aborted["operation_id"], proposal["operation_id"]);
+    assert_eq!(aborted["status"], "aborted");
+    assert!(
+        aborted["reason"].as_str().unwrap().contains("timed out"),
+        "{aborted}"
+    );
+    assert!(tui.wait_for_text(mark, b"timed out"));
+    assert!(source.exists(), "timeout deleted an unsaved file");
+
+    tui.send(b"\r");
+    let retry = peer.wait_for("proposal");
+    assert_eq!(retry["targets"], proposal["targets"]);
+    peer.send(json!({
+        "version": 1,
+        "type": "preflight_reply",
+        "request_id": retry["request_id"],
+        "decision": "safe",
+    }));
+    assert_eq!(
+        peer.wait_for("verified_event")["item"]["kind"],
+        "permanent_delete"
+    );
+    let committed = peer.wait_for("terminal_outcome");
+    assert_eq!(committed["operation_id"], retry["operation_id"]);
+    assert_eq!(committed["status"], "committed");
+    assert!(!source.exists());
+}
+
+#[test]
+fn departing_editor_aborts_trash_without_losing_its_retry_state() {
+    let fixture = Fixture::new();
+    let anchor = IpcClient::spawn(&fixture, "event-observer", &["events"]);
+    anchor.ready();
+    let mut peer = IpcClient::spawn(&fixture, "departing-editor", &["preflight"]);
+    let connection = connection_number(&peer.ready());
+    let directory = fixture.root.join("departing-editor");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("unsaved");
+    fs::write(&source, b"unsaved work").unwrap();
+    let mut tui = Tui::spawn(&fixture, &directory);
+    wait_for_tui_registration(&fixture, connection);
+
+    let mark = tui.mark();
+    tui.send(b"d\r");
+    let proposal = peer.wait_for("proposal");
+    assert_eq!(proposal["operation"], "trash");
+    assert!(source.exists());
+    peer.stop();
+    let aborted = anchor.wait_for("terminal_outcome");
+    assert_eq!(aborted["operation_id"], proposal["operation_id"]);
+    assert_eq!(aborted["status"], "aborted");
+    assert!(tui.wait_for_text(mark, b"disconnected"));
+    assert!(source.exists(), "peer disappearance ran trash");
+
+    tui.send(b"\r");
+    let committed = anchor.wait_for("terminal_outcome");
+    assert_eq!(committed["status"], "committed");
+    assert!(!source.exists(), "retry with no participants did not trash");
 }
