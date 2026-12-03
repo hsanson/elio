@@ -373,9 +373,11 @@ fn broker_re_election_requires_fresh_ready_before_the_next_keyboard_operation() 
     );
     assert!(tui.wait_for_screen_text(mark, "first", TIMEOUT));
 
+    let ready_mark = tui.mark();
     broker.kill();
     let fresh = observer.ready();
     assert_eq!(fresh["reconciliation_required"], true, "{fresh}");
+    assert!(tui.wait_for_screen_text(ready_mark, "first", TIMEOUT));
 
     let mark = tui.mark();
     tui.send(b"r");
