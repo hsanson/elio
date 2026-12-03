@@ -189,3 +189,103 @@ fn cut_paste_move_relocates_a_parked_subtree_tab_and_publishes_one_directory_eve
             .is_file()
     );
 }
+
+#[test]
+fn bulk_rename_converges_with_only_settled_source_and_destination_events() {
+    let fixture = Fixture::new();
+    let mut observer = IpcClient::spawn(
+        &fixture,
+        "ui-bulk-rename-observer",
+        &["preflight", "events"],
+    );
+    let mut last_connection = connection_number(&observer.ready());
+    let directory = fixture.root().join("bulk-rename-workspace");
+    fs::create_dir_all(&directory).unwrap();
+    let first_source = directory.join("a-original.txt");
+    let second_source = directory.join("b-original.txt");
+    let first_destination = directory.join("xa-original.txt");
+    let second_destination = directory.join("yb-original.txt");
+    fs::write(&first_source, b"first").unwrap();
+    fs::write(&second_source, b"second").unwrap();
+
+    let mut first = Tui::spawn(&fixture, &directory);
+    last_connection = wait_for_tui_registration(&fixture, last_connection);
+    let second = Tui::spawn(&fixture, &directory);
+    wait_for_tui_registration(&fixture, last_connection);
+    assert!(first.wait_for_screen_text(0, "a-original.txt", TIMEOUT));
+    assert!(second.wait_for_screen_text(0, "b-original.txt", TIMEOUT));
+
+    let prompt_mark = first.mark();
+    first.send(b"\x01r");
+    assert!(
+        first.wait_for_screen_text(prompt_mark, "Rename 2 files", TIMEOUT),
+        "keyboard selection did not open bulk rename"
+    );
+    first.send(b"x\x1b[B\x1b[Hy");
+    let second_mark = second.mark();
+    first.send(b"\r");
+    let proposal = observer.wait_for("proposal");
+    assert_eq!(proposal["operation"], "rename");
+    let targets = proposal["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    for (source, destination) in [
+        (&first_source, &first_destination),
+        (&second_source, &second_destination),
+    ] {
+        let target = targets
+            .iter()
+            .find(|target| target["source"] == native_path(source))
+            .unwrap_or_else(|| panic!("bulk proposal omitted {}", source.display()));
+        assert_eq!(
+            target["proposed_destination"],
+            native_path(destination),
+            "bulk proposal did not use the final destination"
+        );
+        assert_eq!(target["subtree"], false);
+    }
+    let started = Instant::now();
+    approve(&mut observer, &proposal);
+
+    assert_visible_within(
+        &second,
+        second_mark,
+        "xa-original.txt",
+        started,
+        "second UI did not render the first bulk rename within one second",
+    );
+    assert_visible_within(
+        &second,
+        second_mark,
+        "yb-original.txt",
+        started,
+        "second UI did not render the second bulk rename within one second",
+    );
+
+    let (events, terminal) = finish_operation(&observer, &proposal["operation_id"]);
+    assert_eq!(
+        events.len(),
+        2,
+        "bulk rename must publish one event per settled file"
+    );
+    for (source, destination) in [
+        (&first_source, &first_destination),
+        (&second_source, &second_destination),
+    ] {
+        let event = events
+            .iter()
+            .find(|event| event["item"]["source"] == native_path(source))
+            .unwrap_or_else(|| panic!("bulk events omitted {}", source.display()));
+        assert_eq!(event["item"]["kind"], "rename");
+        assert_eq!(
+            event["item"]["actual_destination"],
+            native_path(destination),
+            "bulk event exposed a staging or fabricated destination"
+        );
+        assert_eq!(event["item"]["subtree"], false);
+    }
+    assert_committed_operation(&proposal, &events, &terminal);
+    assert!(!first_source.exists());
+    assert!(!second_source.exists());
+    assert_eq!(fs::read(first_destination).unwrap(), b"first");
+    assert_eq!(fs::read(second_destination).unwrap(), b"second");
+}
