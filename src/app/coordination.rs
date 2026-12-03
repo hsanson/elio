@@ -43,7 +43,7 @@ pub(crate) struct CoordinationState {
     next_id: u64,
     sequence: u64,
     pending: Option<Pending>,
-    pending_reconciliation: VecDeque<OperationId>,
+    pending_reconciliation: VecDeque<(OperationId, Vec<NativePath>)>,
     pending_terminals: VecDeque<TerminalOutcome>,
 }
 
@@ -444,14 +444,14 @@ impl App {
             return Ok(());
         }
         let result = if editor {
-            self.file_operations.apply_prepared_editor_rename(&plan)
+            self.file_operations.apply_prepared_editor_rename(plan)
         } else {
-            self.file_operations.apply_prepared_bulk_rename(&plan)
+            self.file_operations.apply_prepared_bulk_rename(plan)
         };
         match result {
             Ok(mut completion) => {
                 if let Some(reference) = reference {
-                    for op in &plan {
+                    for op in &completion.settled_renames {
                         self.verified(
                             reference,
                             VerifiedItem::Rename {
@@ -468,38 +468,56 @@ impl App {
                 }
                 self.apply_bulk_rename_completion(completion)
             }
-            Err(error) => {
+            Err(failure) => {
+                let uncertain = !failure.reconciliation_roots.is_empty();
                 if let Some(reference) = reference {
-                    self.uncertain(reference);
-                    self.terminal(reference, TerminalStatus::Uncertain, Some(error.clone()));
+                    if uncertain {
+                        self.uncertain(reference, &failure.reconciliation_roots)?;
+                    }
+                    self.terminal(
+                        reference,
+                        if uncertain {
+                            TerminalStatus::Uncertain
+                        } else {
+                            TerminalStatus::Failed
+                        },
+                        Some(failure.status.clone()),
+                    );
                 }
                 if editor {
                     if let Some(overlay) = self.file_operations.editor_rename_confirm_overlay_mut()
                     {
-                        overlay.error = Some(error.clone());
+                        overlay.error = Some(failure.status.clone());
                     }
                 } else if let Some(overlay) = self.file_operations.bulk_rename_overlay_mut() {
                     let cursor = overlay.cursor_line;
                     if let Some(line) = overlay.line_errors.get_mut(cursor) {
-                        *line = Some(error.clone());
+                        *line = Some(failure.status.clone());
                     }
                 }
-                self.status = error;
+                self.status = failure.status;
                 Ok(())
             }
         }
     }
 
-    fn uncertain(&mut self, reference: &OperationRef) {
+    fn uncertain(&mut self, reference: &OperationRef, roots: &[PathBuf]) -> anyhow::Result<()> {
+        let roots = roots
+            .iter()
+            .cloned()
+            .map(NativePath::new)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         if let Some(state) = self.coordination.as_mut()
             && !state
                 .pending_reconciliation
-                .contains(&reference.operation_id)
+                .iter()
+                .any(|(id, _)| id == &reference.operation_id)
         {
             state
                 .pending_reconciliation
-                .push_back(reference.operation_id.clone());
+                .push_back((reference.operation_id.clone(), roots));
         }
+        Ok(())
     }
 
     fn terminal(
@@ -531,11 +549,12 @@ impl App {
                 item,
             })) && !state
                 .pending_reconciliation
-                .contains(&reference.operation_id)
+                .iter()
+                .any(|(id, _)| id == &reference.operation_id)
             {
                 state
                     .pending_reconciliation
-                    .push_back(reference.operation_id.clone());
+                    .push_back((reference.operation_id.clone(), Vec::new()));
             }
         }
     }
@@ -544,7 +563,7 @@ impl App {
         let Some(state) = self.coordination.as_mut().filter(|state| state.ready) else {
             return;
         };
-        while let Some(operation_id) = state.pending_reconciliation.front() {
+        while let Some((operation_id, roots)) = state.pending_reconciliation.front() {
             if !state
                 .client
                 .send(WireMessage::Reconciliation(Reconciliation {
@@ -552,7 +571,7 @@ impl App {
                         origin_id: state.origin_id.clone(),
                         operation_id: operation_id.clone(),
                     },
-                    roots: Vec::new(),
+                    roots: roots.clone(),
                 }))
             {
                 return;

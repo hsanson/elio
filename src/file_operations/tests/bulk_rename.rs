@@ -402,7 +402,7 @@ fn bulk_destination_drift_aborts_whole_plan_before_staging() {
             .starts_with(".elio-rename-")
     }));
     fs::write(root.join("d.txt"), "other app").expect("failed to create destination drift");
-    assert!(state.apply_prepared_bulk_rename(&plan).is_err());
+    assert!(state.apply_prepared_bulk_rename(plan).is_err());
     assert_eq!(fs::read_to_string(first).unwrap(), "first");
     assert_eq!(fs::read_to_string(second).unwrap(), "second");
     assert_eq!(fs::read_to_string(root.join("d.txt")).unwrap(), "other app");

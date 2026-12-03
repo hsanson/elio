@@ -208,3 +208,35 @@ fn bulk_plan_does_not_follow_directory_symlink() {
     assert!(!plan[0].affects_subtree);
     fs::remove_dir_all(root).expect("failed to remove test root");
 }
+
+#[test]
+fn conflicted_rollback_preserves_new_file_and_marks_both_directories_uncertain() {
+    let root = std::env::temp_dir().join(format!("elio-bulk-conflict-{}", std::process::id()));
+    let left = root.join("left");
+    let right = root.join("right");
+    let stage = left.join(".elio-rename-stage");
+    fs::create_dir_all(&stage).expect("failed to create stage");
+    fs::create_dir_all(&right).expect("failed to create destination directory");
+    let source = left.join("a.txt");
+    let staged = stage.join("a.txt");
+    fs::write(&staged, "original").expect("failed to stage original");
+    fs::write(&source, "other app").expect("failed to create concurrent replacement");
+    let op = RenameOp {
+        old_path: source.clone(),
+        original_label: "a.txt".into(),
+        new_label: "b.txt".into(),
+        new_path: right.join("b.txt"),
+        affects_subtree: false,
+    };
+    let stage_entry = StagedRename {
+        op: &op,
+        temp_path: staged.clone(),
+        temp_dir: stage,
+    };
+    let mut roots = Vec::new();
+    rollback_staged(&[stage_entry], &mut roots);
+    assert_eq!(fs::read_to_string(source).unwrap(), "other app");
+    assert_eq!(fs::read_to_string(staged).unwrap(), "original");
+    assert_eq!(roots, vec![left, right]);
+    fs::remove_dir_all(root).expect("failed to remove test root");
+}
