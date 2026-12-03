@@ -142,6 +142,8 @@ impl App {
         } else {
             None
         };
+        self.tabs
+            .apply_coordination_change(source, navigation_destination, subtree);
         let cwd = self.file_browser.cwd.clone();
         if subtree && cwd.starts_with(source) {
             let target = navigation_destination
@@ -172,6 +174,12 @@ impl App {
     }
 
     fn reconcile_coordination(&mut self, roots: &[NativePath]) {
+        self.tabs.invalidate_coordination(
+            &roots
+                .iter()
+                .map(|root| root.as_path().to_path_buf())
+                .collect::<Vec<_>>(),
+        );
         let cwd = &self.file_browser.cwd;
         if roots.is_empty()
             || roots.iter().any(|root| {
