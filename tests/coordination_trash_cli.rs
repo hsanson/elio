@@ -273,6 +273,20 @@ impl Tui {
                 Ok(())
             });
         }
+        #[cfg(target_os = "freebsd")]
+        let child = {
+            // ponytail: retry two transient PTY session EPERM failures; use a dedicated launcher if persistent.
+            let mut retries = 0;
+            loop {
+                match command.spawn() {
+                    Err(error) if error.raw_os_error() == Some(libc::EPERM) && retries < 2 => {
+                        retries += 1;
+                    }
+                    result => break result.unwrap(),
+                }
+            }
+        };
+        #[cfg(not(target_os = "freebsd"))]
         let child = command.spawn().unwrap();
         unsafe { libc::close(controlling_tty) };
         Self {
