@@ -24,7 +24,6 @@ const MAX_DEADLINE_MS: u64 = 60_000;
 // conservative rescan instead of growing a durable replay index.
 const EVENT_HISTORY_LIMIT: usize = 4096;
 
-#[expect(dead_code)]
 pub(super) fn serve(host: Host) {
     let (sender, receiver) = mpsc::sync_channel(ROUTER_QUEUE);
     let accept_sender = sender.clone();
