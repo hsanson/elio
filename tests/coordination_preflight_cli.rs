@@ -615,3 +615,103 @@ fn bulk_rename_timeout_and_live_cancel_leave_the_batch_retryable() {
             .starts_with(".elio-rename-")
     }));
 }
+
+#[test]
+fn batch_move_unsafe_then_timeout_keeps_every_item_for_safe_retry() {
+    let fixture = Fixture::new();
+    let mut safety = IpcClient::spawn(&fixture, "move-unsafe", &["preflight", "events"]);
+    let ready = safety.ready();
+    let peer = ready["connection_id"].as_str().unwrap().to_owned();
+    let root = fixture.root().join("move-unsafe-timeout");
+    let source_directory = root.join("source");
+    let destination_directory = root.join("destination");
+    fs::create_dir_all(&source_directory).unwrap();
+    fs::create_dir_all(&destination_directory).unwrap();
+    fs::write(destination_directory.join("landing"), b"stay").unwrap();
+    let first = source_directory.join("first");
+    let second = source_directory.join("second");
+    fs::write(&first, b"first contents").unwrap();
+    fs::write(&second, b"second contents").unwrap();
+
+    let mut tui = Tui::spawn(&fixture, &source_directory);
+    wait_for_tui_registration(&fixture, connection_number(&ready));
+    assert!(tui.wait_for_screen_text(0, "first", TIMEOUT));
+    assert!(tui.wait_for_screen_text(0, "second", TIMEOUT));
+    tui.send(b"\x01x");
+    assert!(tui.wait_for_screen_text(0, "2 cut", TIMEOUT));
+    tui.send(b"h");
+    assert!(tui.wait_for_screen_text(0, "destination", TIMEOUT));
+    tui.send(b"k");
+    let entered_mark = tui.mark();
+    tui.send(b"l");
+    assert!(tui.wait_for_screen_text(entered_mark, "stay", TIMEOUT));
+    tui.send(b"p");
+
+    let unsafe_proposal = safety.wait_for("proposal");
+    assert_eq!(unsafe_proposal["operation"], "move");
+    assert_eq!(unsafe_proposal["targets"].as_array().unwrap().len(), 2);
+    let warning_mark = tui.mark();
+    reply(
+        &mut safety,
+        &unsafe_proposal,
+        "unsafe",
+        &second,
+        "unsaved move target",
+    );
+    let (events, terminal) = finish_operation(&safety, &unsafe_proposal["operation_id"]);
+    assert!(events.is_empty());
+    assert_terminal(&terminal, &unsafe_proposal, "aborted");
+    let reason = terminal["reason"].as_str().unwrap();
+    assert!(reason.contains(&peer));
+    assert!(reason.contains(&second.display().to_string()));
+    assert!(reason.contains("unsaved move target"));
+    assert!(tui.wait_for_screen_text(warning_mark, &peer, TIMEOUT));
+    assert!(tui.wait_for_screen_text(warning_mark, "second", TIMEOUT));
+    assert!(tui.wait_for_screen_text(warning_mark, "unsaved move target", TIMEOUT));
+    assert_eq!(fs::read(&first).unwrap(), b"first contents");
+    assert_eq!(fs::read(&second).unwrap(), b"second contents");
+    assert!(!destination_directory.join("first").exists());
+    assert!(!destination_directory.join("second").exists());
+
+    tui.send(b"p");
+    let timed_out = safety.wait_for("proposal");
+    assert_ne!(timed_out["request_id"], unsafe_proposal["request_id"]);
+    assert_eq!(timed_out["targets"], unsafe_proposal["targets"]);
+    let warning_mark = tui.mark();
+    let (events, terminal) = finish_operation(&safety, &timed_out["operation_id"]);
+    assert!(events.is_empty());
+    assert_terminal(&terminal, &timed_out, "aborted");
+    assert!(terminal["reason"].as_str().unwrap().contains(&peer));
+    assert!(terminal["reason"].as_str().unwrap().contains("timed out"));
+    assert!(tui.wait_for_screen_text(warning_mark, &peer, TIMEOUT));
+    assert!(tui.wait_for_screen_text(warning_mark, "timed out", TIMEOUT));
+    assert_eq!(fs::read(&first).unwrap(), b"first contents");
+    assert_eq!(fs::read(&second).unwrap(), b"second contents");
+    assert!(!destination_directory.join("first").exists());
+    assert!(!destination_directory.join("second").exists());
+
+    tui.send(b"p");
+    let approved = safety.wait_for("proposal");
+    safety.send(json!({
+        "version": 1,
+        "type": "preflight_reply",
+        "request_id": approved["request_id"],
+        "decision": "safe",
+    }));
+    let (events, terminal) = finish_operation(&safety, &approved["operation_id"]);
+    assert_terminal(&terminal, &approved, "committed");
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| {
+        event["operation_id"] == approved["operation_id"] && event["item"]["kind"] == "move"
+    }));
+    assert!(!first.exists());
+    assert!(!second.exists());
+    assert_eq!(
+        fs::read(destination_directory.join("first")).unwrap(),
+        b"first contents"
+    );
+    assert_eq!(
+        fs::read(destination_directory.join("second")).unwrap(),
+        b"second contents"
+    );
+}
