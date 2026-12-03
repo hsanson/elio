@@ -375,3 +375,136 @@ fn known_move_peer_disconnect_aborts_the_batch_then_retry_commits() {
         b"second"
     );
 }
+
+#[test]
+fn bulk_rename_timeout_and_live_cancel_leave_the_batch_retryable() {
+    let fixture = Fixture::new();
+    let mut safety = IpcClient::spawn(&fixture, "bulk-rename-editor", &["preflight", "events"]);
+    let ready = safety.ready();
+    let peer = ready["connection_id"].as_str().unwrap().to_owned();
+    let directory = fixture.root().join("bulk-rename");
+    fs::create_dir_all(&directory).unwrap();
+    let first = directory.join("a.txt");
+    let second = directory.join("b.txt");
+    let first_destination = directory.join("xa.txt");
+    let second_destination = directory.join("yb.txt");
+    fs::write(&first, b"first").unwrap();
+    fs::write(&second, b"second").unwrap();
+
+    let mut tui = Tui::spawn(&fixture, &directory);
+    wait_for_tui_registration(&fixture, connection_number(&ready));
+    assert!(tui.wait_for_screen_text(0, "a.txt", TIMEOUT));
+    assert!(tui.wait_for_screen_text(0, "b.txt", TIMEOUT));
+    tui.send(b"\x01r");
+    assert!(tui.wait_for_screen_text(0, "Rename 2 files", TIMEOUT));
+    tui.send(b"x\x1b[B\x1b[Hy\r");
+
+    let timed_out = safety.wait_for("proposal");
+    assert_eq!(timed_out["operation"], "rename");
+    assert_eq!(timed_out["targets"].as_array().unwrap().len(), 2);
+    assert!(
+        timed_out["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|target| {
+                target["source"] == native_path(&first)
+                    && target["proposed_destination"] == native_path(&first_destination)
+            })
+    );
+    assert!(
+        timed_out["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|target| {
+                target["source"] == native_path(&second)
+                    && target["proposed_destination"] == native_path(&second_destination)
+            })
+    );
+    assert!(
+        timed_out["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|target| target["subtree"] == false)
+    );
+    assert_eq!(fs::read(&first).unwrap(), b"first");
+    assert_eq!(fs::read(&second).unwrap(), b"second");
+    assert!(!first_destination.exists());
+    assert!(!second_destination.exists());
+
+    let warning_mark = tui.mark();
+    let (events, terminal) = finish_operation(&safety, &timed_out["operation_id"]);
+    assert!(events.is_empty());
+    assert_terminal(&terminal, &timed_out, "aborted");
+    assert!(terminal["reason"].as_str().unwrap().contains(&peer));
+    assert!(terminal["reason"].as_str().unwrap().contains("timed out"));
+    assert!(tui.wait_for_screen_text(warning_mark, &peer, TIMEOUT));
+    assert!(tui.wait_for_screen_text(warning_mark, "timed out", TIMEOUT));
+    assert_eq!(fs::read(&first).unwrap(), b"first");
+    assert_eq!(fs::read(&second).unwrap(), b"second");
+    assert!(!first_destination.exists());
+    assert!(!second_destination.exists());
+    assert!(!fs::read_dir(&directory).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".elio-rename-")
+    }));
+
+    tui.send(b"\r");
+    let cancelled = safety.wait_for("proposal");
+    assert_ne!(cancelled["request_id"], timed_out["request_id"]);
+    assert_eq!(cancelled["targets"], timed_out["targets"]);
+    let cancel_mark = tui.mark();
+    tui.send(b"\x1b");
+    assert!(tui.wait_for_screen_text(
+        cancel_mark,
+        "Operation cancelled while checking other applications",
+        TIMEOUT
+    ));
+    safety.send(json!({
+        "version": 1,
+        "type": "preflight_reply",
+        "request_id": cancelled["request_id"],
+        "decision": "safe",
+    }));
+    let (events, terminal) = finish_operation(&safety, &cancelled["operation_id"]);
+    assert!(events.is_empty());
+    assert_terminal(&terminal, &cancelled, "aborted");
+    assert_eq!(terminal["reason"], "cancelled by user");
+    assert_eq!(fs::read(&first).unwrap(), b"first");
+    assert_eq!(fs::read(&second).unwrap(), b"second");
+    assert!(!first_destination.exists());
+    assert!(!second_destination.exists());
+
+    tui.send(b"\r");
+    let approved = safety.wait_for("proposal");
+    assert_ne!(approved["request_id"], cancelled["request_id"]);
+    assert_eq!(approved["targets"], timed_out["targets"]);
+    safety.send(json!({
+        "version": 1,
+        "type": "preflight_reply",
+        "request_id": approved["request_id"],
+        "decision": "safe",
+    }));
+    let (events, terminal) = finish_operation(&safety, &approved["operation_id"]);
+    assert_terminal(&terminal, &approved, "committed");
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| {
+        event["operation_id"] == approved["operation_id"] && event["item"]["kind"] == "rename"
+    }));
+    assert!(!first.exists());
+    assert!(!second.exists());
+    assert_eq!(fs::read(&first_destination).unwrap(), b"first");
+    assert_eq!(fs::read(&second_destination).unwrap(), b"second");
+    assert!(!fs::read_dir(&directory).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".elio-rename-")
+    }));
+}
