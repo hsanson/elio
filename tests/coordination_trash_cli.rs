@@ -246,7 +246,7 @@ impl Tui {
             .stdin(Stdio::from(slave_file))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::null());
-        // FreeBSD's login_tty retries with the current session when setsid returns EPERM.
+        // Use FreeBSD's native controlling-PTY setup for the child session.
         #[cfg(target_os = "freebsd")]
         unsafe {
             command.pre_exec(move || {
