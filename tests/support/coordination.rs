@@ -28,6 +28,13 @@ impl Fixture {
         let root = temp_path("coordination");
         #[cfg(target_os = "macos")]
         let root = PathBuf::from("/private/tmp").join(root.file_name().unwrap());
+        #[cfg(windows)]
+        let root = root
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join(root.file_name().unwrap());
         let runtime = root.join("runtime");
         let config_home = root.join("config");
         let data_home = root.join("data");
