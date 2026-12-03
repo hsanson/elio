@@ -423,6 +423,10 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Ok(());
         }
+        if crate::config::key_bindings().matches_cancel_key(key) && self.cancel_waiting_for_broker()
+        {
+            return Ok(());
+        }
 
         if self.overlays.item_details.is_some() {
             if crate::config::key_bindings().matches_cancel_key(key)

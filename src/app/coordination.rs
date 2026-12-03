@@ -61,6 +61,13 @@ struct Pending {
     expires: Instant,
 }
 
+struct AwaitingBroker {
+    operation: OperationKind,
+    targets: Vec<(PathBuf, Option<PathBuf>, bool)>,
+    mutation: PendingMutation,
+    expires: Instant,
+}
+
 pub(crate) struct CoordinationState {
     client: Client,
     origin_id: OriginId,
@@ -69,6 +76,7 @@ pub(crate) struct CoordinationState {
     next_id: u64,
     sequence: u64,
     pending: Option<Pending>,
+    awaiting_broker: Option<AwaitingBroker>,
     trash_jobs: HashMap<u64, OperationRef>,
     pending_reconciliation: VecDeque<(OperationId, Vec<NativePath>)>,
     paste_jobs: HashMap<u64, OperationRef>,
@@ -96,6 +104,7 @@ impl App {
             next_id: 0,
             sequence: 0,
             pending: None,
+            awaiting_broker: None,
             trash_jobs: HashMap::new(),
             pending_reconciliation: VecDeque::new(),
             paste_jobs: HashMap::new(),
@@ -106,7 +115,20 @@ impl App {
     pub(crate) fn coordination_pending(&self) -> bool {
         self.coordination
             .as_ref()
-            .is_some_and(|state| state.pending.is_some())
+            .is_some_and(|state| state.pending.is_some() || state.awaiting_broker.is_some())
+    }
+
+    pub(crate) fn cancel_waiting_for_broker(&mut self) -> bool {
+        let Some(awaiting) = self
+            .coordination
+            .as_mut()
+            .and_then(|state| state.awaiting_broker.take())
+        else {
+            return false;
+        };
+        self.restore_unstarted(awaiting.mutation);
+        self.status = "Operation cancelled while connecting to other applications".into();
+        true
     }
 
     pub(crate) fn begin_coordinated_rename(
@@ -200,18 +222,23 @@ impl App {
         if self
             .coordination
             .as_ref()
-            .is_some_and(|state| state.pending.is_some())
+            .is_some_and(|state| state.pending.is_some() || state.awaiting_broker.is_some())
         {
             self.restore_unstarted(mutation);
             self.status = "Waiting for another application's safety check".into();
             return Ok(());
         }
-        let Some(state) = self.coordination.as_ref() else {
+        let Some(state) = self.coordination.as_mut() else {
             return self.execute_coordinated(mutation, None);
         };
         if !state.ready {
-            self.execute_coordinated(mutation, None)?;
-            self.status = UNPROTECTED_WARNING.into();
+            state.awaiting_broker = Some(AwaitingBroker {
+                operation,
+                targets,
+                mutation,
+                expires: Instant::now() + crate::config::preflight_timeout(),
+            });
+            self.status = "Connecting to other applications…".into();
             return Ok(());
         }
         let target_count = targets.len();
@@ -283,11 +310,21 @@ impl App {
         {
             match notice {
                 Notice::Ready(ready) => {
-                    if let Some(state) = self.coordination.as_mut() {
+                    let awaiting = self.coordination.as_mut().and_then(|state| {
                         state.ready = true;
-                    }
+                        state.awaiting_broker.take()
+                    });
                     if ready.reconciliation_required {
                         self.reconcile_coordination(&[]);
+                    }
+                    if let Some(awaiting) = awaiting
+                        && let Err(error) = self.begin_coordinated(
+                            awaiting.operation,
+                            awaiting.targets,
+                            awaiting.mutation,
+                        )
+                    {
+                        self.status = format!("Operation failed: {error}");
                     }
                     changed = true;
                 }
@@ -379,6 +416,23 @@ impl App {
                     connection_id: ConnectionId::new("broker"),
                 },
             );
+            changed = true;
+        }
+        let awaiting_expired = self
+            .coordination
+            .as_ref()
+            .and_then(|state| state.awaiting_broker.as_ref())
+            .is_some_and(|awaiting| Instant::now() >= awaiting.expires);
+        if awaiting_expired
+            && let Some(awaiting) = self
+                .coordination
+                .as_mut()
+                .and_then(|state| state.awaiting_broker.take())
+        {
+            self.status = match self.execute_coordinated(awaiting.mutation, None) {
+                Ok(()) => UNPROTECTED_WARNING.into(),
+                Err(error) => format!("Operation failed: {error}; {UNPROTECTED_WARNING}"),
+            };
             changed = true;
         }
         self.flush_coordination_outcomes();

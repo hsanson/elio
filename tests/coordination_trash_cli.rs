@@ -99,9 +99,8 @@ impl IpcClient {
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { return };
-                let Ok(frame) = serde_json::from_str(&line) else {
-                    return;
-                };
+                let frame = serde_json::from_str(&line)
+                    .unwrap_or_else(|error| panic!("non-JSON helper stdout ({error}): {line:?}"));
                 if send.send(frame).is_err() {
                     return;
                 }
@@ -133,7 +132,9 @@ impl IpcClient {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(!remaining.is_zero(), "timed out waiting for {message_type}");
-            let frame = self.frames.recv_timeout(remaining).unwrap();
+            let frame = self.frames.recv_timeout(remaining).unwrap_or_else(|error| {
+                panic!("timed out or closed while waiting for {message_type}: {error}")
+            });
             if frame["type"] == message_type {
                 return frame;
             }
@@ -497,4 +498,85 @@ fn os_trash_publishes_only_the_verified_source() {
     let terminal = observer.wait_for("terminal_outcome");
     assert_eq!(terminal["status"], "committed");
     assert_eq!(terminal["operation_id"], proposal["operation_id"]);
+}
+
+#[test]
+fn operation_waits_for_initial_broker_ready_before_mutation() {
+    let fixture = Fixture::new();
+    let mut observer = IpcClient::spawn(&fixture, "paused-broker", &["preflight", "events"]);
+    observer.ready();
+    fs::write(
+        &fixture.config,
+        "[coordination]\npreflight_timeout_ms = 4000\n",
+    )
+    .unwrap();
+    let directory = fixture.root.join("initial-ready");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("delete-me");
+    fs::write(&source, b"unsaved buffer").unwrap();
+    let broker_pid = observer.child.id() as i32;
+    assert_eq!(unsafe { libc::kill(broker_pid, libc::SIGSTOP) }, 0);
+
+    let mut tui = Tui::spawn(&fixture, &directory);
+    assert!(tui.wait_for_text(0, b"delete-me"));
+    let mark = tui.mark();
+    tui.send(b"D\r");
+    assert!(tui.wait_for_text(mark, b"Connecting to other applications"));
+    assert!(source.exists(), "mutation ran before broker readiness");
+    assert_eq!(unsafe { libc::kill(broker_pid, libc::SIGCONT) }, 0);
+    assert!(
+        observer.child.try_wait().unwrap().is_none(),
+        "broker helper exited while paused"
+    );
+
+    let proposal = observer.wait_for("proposal");
+    assert!(source.exists(), "mutation ran before peer safety reply");
+    observer.send(json!({
+        "version": 1,
+        "type": "preflight_reply",
+        "request_id": proposal["request_id"],
+        "decision": "safe",
+    }));
+    assert_eq!(observer.wait_for("terminal_outcome")["status"], "committed");
+    assert!(!source.exists());
+}
+
+#[test]
+fn cancelling_initial_broker_wait_does_not_run_after_ready() {
+    let fixture = Fixture::new();
+    let observer = IpcClient::spawn(&fixture, "paused-broker-cancel", &["preflight"]);
+    observer.ready();
+    fs::write(
+        &fixture.config,
+        "[coordination]\npreflight_timeout_ms = 4000\n",
+    )
+    .unwrap();
+    let directory = fixture.root.join("initial-cancel");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("keep-me");
+    fs::write(&source, b"unsaved buffer").unwrap();
+    let broker_pid = observer.child.id() as i32;
+    assert_eq!(unsafe { libc::kill(broker_pid, libc::SIGSTOP) }, 0);
+
+    let mut tui = Tui::spawn(&fixture, &directory);
+    assert!(tui.wait_for_text(0, b"keep-me"));
+    let mark = tui.mark();
+    tui.send(b"D\r");
+    assert!(tui.wait_for_text(mark, b"Connecting to other applications"));
+    let mark = tui.mark();
+    tui.send(b"\x1b");
+    assert!(
+        tui.wait_for_text(mark, b"Delete permanently 1 selected file?"),
+        "Esc did not restore the confirmation overlay"
+    );
+    assert_eq!(unsafe { libc::kill(broker_pid, libc::SIGCONT) }, 0);
+
+    assert!(matches!(
+        observer.frames.recv_timeout(Duration::from_millis(250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(
+        source.exists(),
+        "cancelled operation ran after broker became ready"
+    );
 }
