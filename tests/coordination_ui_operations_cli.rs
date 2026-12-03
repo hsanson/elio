@@ -325,15 +325,15 @@ fn assert_directory_removal_converges(operation: &str, input: &[u8], source_name
     let started = Instant::now();
     approve(&mut observer, &proposal);
 
-    assert_visible_within(
-        &second,
-        second_mark,
-        "remaining-parent-marker.txt",
-        started,
-        "second UI did not escape the removed subtree within one second",
-    );
-
+    let remaining = CONVERGENCE_TIMEOUT.saturating_sub(started.elapsed());
+    let converged = !remaining.is_zero()
+        && second.wait_for_screen_text(second_mark, "remaining-parent-marker.txt", remaining);
     let (events, terminal) = finish_operation(&observer, &proposal["operation_id"]);
+    assert!(
+        converged,
+        "second UI did not escape the removed subtree within one second; terminal={terminal}; source_exists={}",
+        source.exists()
+    );
     assert_eq!(
         events.len(),
         1,
