@@ -24,6 +24,8 @@ use unicode_width::UnicodeWidthChar;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const ROWS: usize = 30;
 const COLUMNS: usize = 120;
+#[cfg(target_os = "freebsd")]
+static OPENPTY_LOCK: Mutex<()> = Mutex::new(());
 
 struct TerminalScreen {
     cells: Vec<Vec<char>>,
@@ -293,17 +295,22 @@ fn spawn_unix(fixture: &Fixture, directory: &Path) -> (Child, File, File) {
     let size_ptr = &size as *const _;
     #[cfg(not(target_os = "linux"))]
     let size_ptr = &mut size as *mut _;
-    unsafe {
-        assert_eq!(
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                size_ptr,
-            ),
-            0
-        );
+    {
+        // FreeBSD openpty uses ptsname's process-global buffer while opening the slave.
+        #[cfg(target_os = "freebsd")]
+        let _openpty = OPENPTY_LOCK.lock().unwrap();
+        unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    size_ptr,
+                ),
+                0
+            );
+        }
     }
     let controlling_tty = unsafe { libc::dup(slave) };
     assert!(controlling_tty >= 0);
@@ -347,20 +354,6 @@ fn spawn_unix(fixture: &Fixture, directory: &Path) -> (Child, File, File) {
             Ok(())
         });
     }
-    #[cfg(target_os = "freebsd")]
-    let child = {
-        // ponytail: retry two transient PTY session EPERM failures; use a dedicated launcher if persistent.
-        let mut retries = 0;
-        loop {
-            match command.spawn() {
-                Err(error) if error.raw_os_error() == Some(libc::EPERM) && retries < 2 => {
-                    retries += 1;
-                }
-                result => break result.unwrap(),
-            }
-        }
-    };
-    #[cfg(not(target_os = "freebsd"))]
     let child = command.spawn().unwrap();
     unsafe { libc::close(controlling_tty) };
     (child, input, master_file)
