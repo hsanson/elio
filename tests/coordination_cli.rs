@@ -729,8 +729,8 @@ mod unix_acceptance {
         let mark = tui.mark();
         tui.send(b"r");
         assert!(
-            tui.wait_for_text(mark, b"Rename \"", PROCESS_TIMEOUT),
-            "rename prompt should appear before typing"
+            tui.wait_for_text(mark, b"\x1b[?25h", PROCESS_TIMEOUT),
+            "rename input cursor should appear before typing"
         );
         tui.send(replacement);
     }
@@ -744,8 +744,8 @@ mod unix_acceptance {
         let mark = tui.mark();
         tui.send(&[0x1b]);
         assert!(
-            tui.wait_for_activity(mark, Duration::from_millis(500)),
-            "rename overlay should close after Escape"
+            tui.wait_for_text(mark, b"\x1b[?25l", PROCESS_TIMEOUT),
+            "rename input cursor should disappear after Escape"
         );
     }
 
