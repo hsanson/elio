@@ -7,12 +7,15 @@ use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{Read, Write},
-    os::{fd::FromRawFd, unix::process::CommandExt},
     path::Path,
-    process::{Child, Stdio},
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{
+    os::{fd::FromRawFd, unix::process::CommandExt},
+    process::{Child, Stdio},
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -191,14 +194,20 @@ impl TerminalScreen {
 }
 
 pub struct Tui {
+    #[cfg(unix)]
     child: Child,
+    #[cfg(windows)]
+    process: conpty::Process,
     input: File,
     transcript: Arc<(Mutex<Vec<u8>>, Condvar)>,
 }
 
 impl Tui {
     pub fn spawn(fixture: &Fixture, directory: &Path) -> Self {
+        #[cfg(unix)]
         let (child, input, mut output) = spawn_unix(fixture, directory);
+        #[cfg(windows)]
+        let (process, input, mut output) = conpty::spawn(fixture, directory);
         let transcript = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let transcript_copy = Arc::clone(&transcript);
         thread::spawn(move || {
@@ -213,7 +222,10 @@ impl Tui {
             }
         });
         Self {
+            #[cfg(unix)]
             child,
+            #[cfg(windows)]
+            process,
             input,
             transcript,
         }
@@ -247,11 +259,17 @@ impl Tui {
 
 impl Drop for Tui {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        #[cfg(unix)]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        #[cfg(windows)]
+        self.process.stop();
     }
 }
 
+#[cfg(unix)]
 fn spawn_unix(fixture: &Fixture, directory: &Path) -> (Child, File, File) {
     let mut master = 0;
     let mut slave = 0;
@@ -359,6 +377,7 @@ pub fn finish_operation(client: &IpcClient, operation_id: &Value) -> (Vec<Value>
     }
 }
 
+#[cfg(unix)]
 pub fn native_path(path: &Path) -> Value {
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -366,4 +385,272 @@ pub fn native_path(path: &Path) -> Value {
         "encoding": "unix_bytes",
         "data": STANDARD.encode(path.as_os_str().as_bytes()),
     })
+}
+
+#[cfg(windows)]
+pub fn native_path(path: &Path) -> Value {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let bytes = path
+        .as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    json!({
+        "encoding": "windows_utf16le",
+        "data": STANDARD.encode(bytes),
+    })
+}
+
+#[cfg(windows)]
+mod conpty {
+    use super::{COLUMNS, Fixture, Path, ROWS, elio};
+    use std::{
+        ffi::{OsStr, c_void},
+        fs::File,
+        mem::size_of,
+        os::windows::{ffi::OsStrExt, io::FromRawHandle},
+        process::Command,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::{
+            Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON},
+            Pipes::CreatePipe,
+            Threading::{
+                CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+                EXTENDED_STARTUPINFO_PRESENT, INFINITE, InitializeProcThreadAttributeList,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTUPINFOEXW,
+                TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+            },
+        },
+    };
+
+    struct Handle(HANDLE);
+
+    impl Handle {
+        fn into_file(mut self) -> File {
+            let handle = self.0;
+            self.0 = null_mut();
+            unsafe { File::from_raw_handle(handle) }
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct PseudoConsole(HPCON);
+
+    impl Drop for PseudoConsole {
+        fn drop(&mut self) {
+            unsafe {
+                ClosePseudoConsole(self.0);
+            }
+        }
+    }
+
+    pub(super) struct Process {
+        process: Handle,
+        _console: PseudoConsole,
+        stopped: bool,
+    }
+
+    impl Process {
+        pub(super) fn stop(&mut self) {
+            if self.stopped {
+                return;
+            }
+            self.stopped = true;
+            unsafe {
+                TerminateProcess(self.process.0, 1);
+                WaitForSingleObject(self.process.0, INFINITE);
+            }
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    pub(super) fn spawn(fixture: &Fixture, directory: &Path) -> (Process, File, File) {
+        let (input_read, input_write) = pipe();
+        let (output_read, output_write) = pipe();
+        let mut console = 0;
+        let result = unsafe {
+            CreatePseudoConsole(
+                COORD {
+                    X: COLUMNS as i16,
+                    Y: ROWS as i16,
+                },
+                input_read.0,
+                output_write.0,
+                0,
+                &mut console,
+            )
+        };
+        assert!(result >= 0, "CreatePseudoConsole failed: {result:#x}");
+        let console = PseudoConsole(console);
+        drop(input_read);
+        drop(output_write);
+
+        let mut attribute_bytes = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attribute_bytes);
+        }
+        assert!(attribute_bytes > 0);
+        let mut attribute_storage = vec![0_usize; attribute_bytes.div_ceil(size_of::<usize>())];
+        let attributes = attribute_storage.as_mut_ptr().cast();
+        assert_ne!(
+            unsafe { InitializeProcThreadAttributeList(attributes, 1, 0, &mut attribute_bytes) },
+            0,
+            "InitializeProcThreadAttributeList failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_ne!(
+            unsafe {
+                UpdateProcThreadAttribute(
+                    attributes,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                    console.0 as *const c_void,
+                    size_of::<HPCON>(),
+                    null_mut(),
+                    null(),
+                )
+            },
+            0,
+            "UpdateProcThreadAttribute failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let mut configured = elio();
+        fixture.configure(&mut configured);
+        configured
+            .arg("--config")
+            .arg(fixture.config())
+            .arg(directory);
+        let executable = configured.get_program().to_owned();
+        let mut command_line =
+            command_line(std::iter::once(configured.get_program()).chain(configured.get_args()));
+        let executable = wide_nul(&executable);
+        let environment = environment_block(&configured);
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.lpAttributeList = attributes;
+        let mut info = PROCESS_INFORMATION::default();
+        let created = unsafe {
+            CreateProcessW(
+                executable.as_ptr(),
+                command_line.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                environment.as_ptr().cast(),
+                null(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        };
+        unsafe {
+            DeleteProcThreadAttributeList(attributes);
+        }
+        assert_ne!(
+            created,
+            0,
+            "CreateProcessW failed: {}",
+            std::io::Error::last_os_error()
+        );
+        drop(Handle(info.hThread));
+
+        (
+            Process {
+                process: Handle(info.hProcess),
+                _console: console,
+                stopped: false,
+            },
+            input_write.into_file(),
+            output_read.into_file(),
+        )
+    }
+
+    fn pipe() -> (Handle, Handle) {
+        let mut read = null_mut();
+        let mut write = null_mut();
+        assert_ne!(
+            unsafe { CreatePipe(&mut read, &mut write, null(), 0) },
+            0,
+            "CreatePipe failed: {}",
+            std::io::Error::last_os_error()
+        );
+        (Handle(read), Handle(write))
+    }
+
+    fn wide_nul(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(Some(0)).collect()
+    }
+
+    fn command_line<'a>(arguments: impl IntoIterator<Item = &'a OsStr>) -> Vec<u16> {
+        let mut line = Vec::new();
+        for (index, argument) in arguments.into_iter().enumerate() {
+            if index != 0 {
+                line.push(b' ' as u16);
+            }
+            line.push(b'"' as u16);
+            let mut backslashes = 0;
+            for unit in argument.encode_wide() {
+                if unit == b'\\' as u16 {
+                    backslashes += 1;
+                } else {
+                    line.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
+                    if unit == b'"' as u16 {
+                        line.extend(std::iter::repeat_n(b'\\' as u16, backslashes + 1));
+                    }
+                    line.push(unit);
+                    backslashes = 0;
+                }
+            }
+            line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
+            line.push(b'"' as u16);
+        }
+        line.push(0);
+        line
+    }
+
+    fn environment_block(command: &Command) -> Vec<u16> {
+        let mut variables = std::env::vars_os().collect::<Vec<_>>();
+        for (name, value) in command.get_envs() {
+            variables.retain(|(key, _)| {
+                !key.to_string_lossy()
+                    .eq_ignore_ascii_case(&name.to_string_lossy())
+            });
+            if let Some(value) = value {
+                variables.push((name.to_owned(), value.to_owned()));
+            }
+        }
+        variables.sort_unstable_by(|(left, _), (right, _)| {
+            left.to_string_lossy()
+                .to_ascii_lowercase()
+                .cmp(&right.to_string_lossy().to_ascii_lowercase())
+        });
+        let mut block = Vec::new();
+        for (name, value) in variables {
+            block.extend(name.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(value.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
 }

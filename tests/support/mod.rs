@@ -1,7 +1,7 @@
 #[allow(dead_code)]
 pub mod coordination;
 #[allow(dead_code)]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod terminal;
 
 use std::{
