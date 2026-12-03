@@ -80,6 +80,7 @@ impl App {
     }
 
     pub(super) fn apply_paste_job_result(&mut self, build: PasteBuild) -> bool {
+        self.coordinated_paste_result(&build);
         if !self.file_operations.paste_job_is_current(build.token) {
             return false;
         }

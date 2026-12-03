@@ -1,5 +1,6 @@
 use super::App;
 use crate::{
+    background_jobs::job_results::PasteBuild,
     coordination::{
         client::{Client, Notice},
         path::NativePath,
@@ -23,6 +24,7 @@ const UNPROTECTED_WARNING: &str = "Coordination unavailable; other applications 
 struct OperationRef {
     operation_id: OperationId,
     request_id: RequestId,
+    target_count: usize,
 }
 
 enum PendingMutation {
@@ -203,6 +205,7 @@ impl App {
         let reference = OperationRef {
             operation_id: OperationId::new(id.clone()),
             request_id: RequestId::new(id),
+            target_count: targets.len(),
         };
         let timeout = crate::config::preflight_timeout();
         let proposal = Proposal {
@@ -627,6 +630,44 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn coordinated_paste_result(&mut self, build: &PasteBuild) {
+        if !build.done {
+            return;
+        }
+        let reference = self
+            .coordination
+            .as_mut()
+            .and_then(|state| state.paste_jobs.remove(&build.token));
+        let Some(reference) = reference else {
+            return;
+        };
+        for committed in &build.committed {
+            self.verified(
+                &reference,
+                VerifiedItem::Move {
+                    source: NativePath::new(committed.source.clone()).expect("preflight source"),
+                    actual_destination: NativePath::new(committed.destination.clone())
+                        .expect("preflight destination"),
+                    subtree: committed.subtree,
+                },
+            );
+        }
+        if !build.uncertain_roots.is_empty() {
+            self.uncertain(&reference, &build.uncertain_roots)
+                .expect("preflight roots");
+        }
+        self.terminal(
+            &reference,
+            completion_status(
+                build.committed.len(),
+                reference.target_count,
+                !build.uncertain_roots.is_empty(),
+                build.stopped_early,
+            ),
+            build.status.clone(),
+        );
+    }
+
     fn terminal(
         &mut self,
         reference: &OperationRef,
@@ -836,5 +877,45 @@ impl App {
             refresh_search: true,
             completion: DirectoryLoadCompletion::Keep,
         });
+    }
+}
+
+fn completion_status(
+    committed: usize,
+    total: usize,
+    uncertain: bool,
+    stopped_early: bool,
+) -> TerminalStatus {
+    if uncertain {
+        TerminalStatus::Uncertain
+    } else if committed == 0 && stopped_early {
+        TerminalStatus::Aborted
+    } else if committed == total {
+        TerminalStatus::Committed
+    } else if committed > 0 {
+        TerminalStatus::Partial
+    } else {
+        TerminalStatus::Failed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_and_uncertain_move_results_do_not_claim_full_commit() {
+        assert_eq!(
+            completion_status(1, 2, false, false),
+            TerminalStatus::Partial
+        );
+        assert_eq!(
+            completion_status(1, 2, true, false),
+            TerminalStatus::Uncertain
+        );
+        assert_eq!(
+            completion_status(0, 2, false, true),
+            TerminalStatus::Aborted
+        );
     }
 }
