@@ -142,6 +142,9 @@ impl App {
     }
 
     pub(super) fn apply_trash_job_result(&mut self, build: TrashBuild) -> bool {
+        if let Err(error) = self.coordinated_trash_result(&build) {
+            self.status = format!("Could not publish delete outcome: {error}");
+        }
         if !self.file_operations.trash_job_is_current(build.token) {
             return false;
         }

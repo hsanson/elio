@@ -1,6 +1,6 @@
 use super::App;
 use crate::{
-    background_jobs::job_results::PasteBuild,
+    background_jobs::job_results::{PasteBuild, TrashBuild},
     coordination::{
         client::{Client, Notice},
         path::NativePath,
@@ -49,6 +49,7 @@ pub(crate) struct CoordinationState {
     next_id: u64,
     sequence: u64,
     pending: Option<Pending>,
+    trash_jobs: HashMap<u64, OperationRef>,
     pending_reconciliation: VecDeque<(OperationId, Vec<NativePath>)>,
     paste_jobs: HashMap<u64, OperationRef>,
     pending_terminals: VecDeque<TerminalOutcome>,
@@ -75,6 +76,7 @@ impl App {
             next_id: 0,
             sequence: 0,
             pending: None,
+            trash_jobs: HashMap::new(),
             pending_reconciliation: VecDeque::new(),
             paste_jobs: HashMap::new(),
             pending_terminals: VecDeque::new(),
@@ -552,8 +554,17 @@ impl App {
             next_selection,
             self.duplicate_finder.session.is_some(),
         );
-        if self.job_scheduler.submit_trash(request) {
+        if self.job_scheduler.submit_trash(request.clone()) {
             self.file_browser.selected_paths.clear();
+            if let Some(reference) =
+                reference.filter(|reference| reference.operation == OperationKind::PermanentDelete)
+            {
+                self.coordination
+                    .as_mut()
+                    .expect("coordinated delete has coordination state")
+                    .trash_jobs
+                    .insert(request.token, reference.clone());
+            }
         } else {
             self.file_operations.finish_trash_job(0);
             self.file_operations.restore_trash_overlay(saved_overlay);
@@ -705,6 +716,42 @@ impl App {
                 Ok(())
             }
         }
+    }
+
+    pub(crate) fn coordinated_trash_result(&mut self, build: &TrashBuild) -> anyhow::Result<()> {
+        if !build.done {
+            return Ok(());
+        }
+        let reference = self
+            .coordination
+            .as_mut()
+            .and_then(|state| state.trash_jobs.remove(&build.token));
+        let Some(reference) = reference else {
+            return Ok(());
+        };
+        for committed in &build.committed {
+            self.verified(
+                &reference,
+                VerifiedItem::PermanentDelete {
+                    source: NativePath::new(committed.source.clone())?,
+                    subtree: committed.subtree,
+                },
+            );
+        }
+        if !build.uncertain_roots.is_empty() {
+            self.uncertain(&reference, &build.uncertain_roots)?;
+        }
+        let status = completion_status(
+            build.committed.len(),
+            reference.target_count,
+            !build.uncertain_roots.is_empty(),
+            build.stopped_early,
+        );
+        let reason = (status != TerminalStatus::Committed)
+            .then(|| build.status.clone())
+            .flatten();
+        self.terminal(&reference, status, reason);
+        Ok(())
     }
 
     fn uncertain(&mut self, reference: &OperationRef, roots: &[PathBuf]) -> anyhow::Result<()> {
@@ -1000,9 +1047,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_and_uncertain_move_results_do_not_claim_full_commit() {
+    fn completion_distinguishes_abort_partial_and_uncertain() {
+        assert_eq!(
+            completion_status(0, 2, false, true),
+            TerminalStatus::Aborted
+        );
         assert_eq!(
             completion_status(1, 2, false, false),
+            TerminalStatus::Partial
+        );
+        assert_eq!(
+            completion_status(1, 2, false, true),
             TerminalStatus::Partial
         );
         assert_eq!(
@@ -1010,8 +1065,8 @@ mod tests {
             TerminalStatus::Uncertain
         );
         assert_eq!(
-            completion_status(0, 2, false, true),
-            TerminalStatus::Aborted
+            completion_status(0, 2, true, true),
+            TerminalStatus::Uncertain
         );
     }
 }

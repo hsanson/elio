@@ -2,13 +2,14 @@
 
 mod support;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::{
         fd::FromRawFd,
-        unix::{fs::PermissionsExt, process::CommandExt},
+        unix::{ffi::OsStrExt, fs::PermissionsExt, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -414,4 +415,44 @@ fn unavailable_coordination_keeps_local_delete_usable() {
         !source.exists(),
         "local delete was blocked by unavailable discovery"
     );
+}
+
+#[test]
+fn permanent_delete_publishes_the_verified_source_after_removal() {
+    let fixture = Fixture::new();
+    let mut observer = IpcClient::spawn(
+        &fixture,
+        "delete-outcome-observer",
+        &["preflight", "events"],
+    );
+    let first_connection = connection_number(&observer.ready());
+    let directory = fixture.root.join("verified-delete");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("delete-me");
+    fs::write(&source, b"delete me").unwrap();
+    let mut tui = Tui::spawn(&fixture, &directory);
+    wait_for_tui_registration(&fixture, first_connection);
+
+    tui.send(b"D\r");
+    let proposal = observer.wait_for("proposal");
+    observer.send(json!({
+        "version": 1,
+        "type": "preflight_reply",
+        "request_id": proposal["request_id"],
+        "decision": "safe",
+    }));
+    let event = observer.wait_for("verified_event");
+
+    assert!(!source.exists());
+    assert_eq!(event["item"]["kind"], "permanent_delete");
+    assert_eq!(
+        event["item"]["source"],
+        json!({
+            "encoding": "unix_bytes",
+            "data": STANDARD.encode(source.as_os_str().as_bytes()),
+        })
+    );
+    let terminal = observer.wait_for("terminal_outcome");
+    assert_eq!(terminal["status"], "committed");
+    assert_eq!(terminal["operation_id"], proposal["operation_id"]);
 }
