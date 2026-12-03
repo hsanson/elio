@@ -174,6 +174,20 @@ struct Tui {
 
 impl Tui {
     fn spawn(fixture: &Fixture, directory: &Path) -> Self {
+        Self::spawn_with_command(fixture, directory, elio())
+    }
+
+    fn spawn_elevated(fixture: &Fixture, directory: &Path) -> Self {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sudo -n env XDG_RUNTIME_DIR=\"$XDG_RUNTIME_DIR\" XDG_CONFIG_HOME=\"$XDG_CONFIG_HOME\" XDG_DATA_HOME=\"$XDG_DATA_HOME\" HOME=\"$HOME\" \"$@\"")
+            .arg("elio-elevated-test")
+            .arg(env!("CARGO_BIN_EXE_elio"));
+        Self::spawn_with_command(fixture, directory, command)
+    }
+
+    fn spawn_with_command(fixture: &Fixture, directory: &Path, mut command: Command) -> Self {
         let mut master = 0;
         let mut slave = 0;
         let size = libc::winsize {
@@ -220,7 +234,6 @@ impl Tui {
             }
         });
 
-        let mut command = elio();
         fixture.configure(&mut command);
         command
             .arg("--config")
@@ -579,4 +592,75 @@ fn cancelling_initial_broker_wait_does_not_run_after_ready() {
         source.exists(),
         "cancelled operation ran after broker became ready"
     );
+}
+
+struct RootOwned(PathBuf);
+
+impl Drop for RootOwned {
+    fn drop(&mut self) {
+        let _ = Command::new("sudo")
+            .args(["-n", "rm", "-rf", "--"])
+            .arg(&self.0)
+            .status();
+    }
+}
+
+#[test]
+fn elevated_private_directory_never_reaches_the_invoking_users_broker() {
+    if std::env::var_os("ELIO_REQUIRE_PRIVILEGE_TEST").is_none() {
+        eprintln!(
+            "real elevated relay test requires ELIO_REQUIRE_PRIVILEGE_TEST=1 and passwordless sudo"
+        );
+        return;
+    }
+    assert_ne!(unsafe { libc::geteuid() }, 0, "test must start as non-root");
+    let fixture = Fixture::new();
+    let observer = IpcClient::spawn(&fixture, "unprivileged-editor", &["preflight", "events"]);
+    let first_connection = connection_number(&observer.ready());
+    let directory = fixture.root.join("privileged-operation");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("root-only");
+    let created = Command::new("sudo")
+        .args(["-n", "mkdir", "-m", "700", "--"])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(
+        created.success(),
+        "passwordless sudo must be available in Unix CI"
+    );
+    let _cleanup = RootOwned(source.clone());
+    let private_path = STANDARD.encode(source.as_os_str().as_bytes());
+
+    let mut tui = Tui::spawn_elevated(&fixture, &directory);
+    assert!(tui.wait_for_text(0, b"root-only"));
+    wait_for_tui_registration(&fixture, first_connection);
+    let mark = tui.mark();
+    tui.send(b"D\r");
+    assert!(
+        tui.wait_for_text(mark, b"Coordination unavailable"),
+        "elevated operation did not display the degraded protection warning"
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while source.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!source.exists(), "elevated delete did not complete");
+
+    let deadline = Instant::now() + Duration::from_millis(350);
+    while let Ok(frame) = observer
+        .frames
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        assert!(
+            !frame.to_string().contains(&private_path),
+            "root-only path reached the invoking user's broker: {frame}"
+        );
+        assert_ne!(frame["type"], "proposal", "private proposal escaped relay");
+        assert_ne!(
+            frame["type"], "verified_event",
+            "private event escaped relay"
+        );
+    }
+    tui.send(b"q");
 }
