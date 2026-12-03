@@ -176,6 +176,113 @@ fn rename_warns_and_remains_usable_when_discovery_is_unavailable() {
 }
 
 #[test]
+fn rename_unable_timeout_and_disconnect_each_abort_before_a_safe_retry() {
+    let fixture = Fixture::new();
+    let mut safety = IpcClient::spawn(&fixture, "rename-witness", &["preflight", "events"]);
+    let ready = safety.ready();
+    let peer = ready["connection_id"].as_str().unwrap().to_owned();
+    let directory = fixture.root().join("rename-peer-failures");
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("old");
+    let destination = directory.join("new");
+    fs::write(&source, b"contents").unwrap();
+
+    let mut tui = Tui::spawn(&fixture, &directory);
+    wait_for_tui_registration(&fixture, connection_number(&ready));
+    assert!(tui.wait_for_screen_text(0, "old", TIMEOUT));
+    tui.send(b"r");
+    assert!(tui.wait_for_screen_text(0, "Rename", TIMEOUT));
+    tui.send(b"\x7f\x7f\x7fnew\r");
+
+    let unable = safety.wait_for("proposal");
+    let warning_mark = tui.mark();
+    reply(
+        &mut safety,
+        &unable,
+        "unable_to_check",
+        &source,
+        "editor state unavailable",
+    );
+    let (events, terminal) = finish_operation(&safety, &unable["operation_id"]);
+    assert!(events.is_empty());
+    assert_terminal(&terminal, &unable, "aborted");
+    let reason = terminal["reason"].as_str().unwrap();
+    assert!(reason.contains(&peer));
+    assert!(reason.contains(&source.display().to_string()));
+    assert!(reason.contains("editor state unavailable"));
+    assert!(tui.wait_for_screen_text(warning_mark, &peer, TIMEOUT));
+    assert!(tui.wait_for_screen_text(warning_mark, "old", TIMEOUT));
+    assert!(tui.wait_for_screen_text(warning_mark, "editor state unavailable", TIMEOUT));
+    assert_eq!(fs::read(&source).unwrap(), b"contents");
+    assert!(!destination.exists());
+
+    tui.send(b"\r");
+    let timed_out = safety.wait_for("proposal");
+    let warning_mark = tui.mark();
+    let (events, terminal) = finish_operation(&safety, &timed_out["operation_id"]);
+    assert!(events.is_empty());
+    assert_terminal(&terminal, &timed_out, "aborted");
+    assert!(terminal["reason"].as_str().unwrap().contains(&peer));
+    assert!(terminal["reason"].as_str().unwrap().contains("timed out"));
+    assert!(tui.wait_for_screen_text(warning_mark, &peer, TIMEOUT));
+    assert!(tui.wait_for_screen_text(warning_mark, "timed out", TIMEOUT));
+    assert_eq!(fs::read(&source).unwrap(), b"contents");
+    assert!(!destination.exists());
+
+    let mut disconnecting = IpcClient::spawn(&fixture, "rename-disconnecting", &["preflight"]);
+    let disconnecting_ready = disconnecting.ready();
+    let disconnected_peer = disconnecting_ready["connection_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tui.send(b"\r");
+    let disconnected = safety.wait_for("proposal");
+    let same_proposal = disconnecting.wait_for("proposal");
+    assert_eq!(same_proposal["request_id"], disconnected["request_id"]);
+    let warning_mark = tui.mark();
+    disconnecting.kill();
+    let (events, terminal) = finish_operation(&safety, &disconnected["operation_id"]);
+    assert!(events.is_empty());
+    assert_terminal(&terminal, &disconnected, "aborted");
+    assert!(
+        terminal["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&disconnected_peer)
+    );
+    assert!(
+        terminal["reason"]
+            .as_str()
+            .unwrap()
+            .contains("disconnected")
+    );
+    assert!(tui.wait_for_screen_text(warning_mark, &disconnected_peer, TIMEOUT));
+    assert!(tui.wait_for_screen_text(warning_mark, "disconnected", TIMEOUT));
+    assert_eq!(fs::read(&source).unwrap(), b"contents");
+    assert!(!destination.exists());
+
+    tui.send(b"\r");
+    let approved = safety.wait_for("proposal");
+    safety.send(json!({
+        "version": 1,
+        "type": "preflight_reply",
+        "request_id": approved["request_id"],
+        "decision": "safe",
+    }));
+    let (events, terminal) = finish_operation(&safety, &approved["operation_id"]);
+    assert_terminal(&terminal, &approved, "committed");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["item"]["kind"], "rename");
+    assert_eq!(events[0]["item"]["source"], native_path(&source));
+    assert_eq!(
+        events[0]["item"]["actual_destination"],
+        native_path(&destination)
+    );
+    assert!(!source.exists());
+    assert_eq!(fs::read(&destination).unwrap(), b"contents");
+}
+
+#[test]
 fn batch_move_unable_to_check_dirty_descendant_keeps_every_item_for_safe_retry() {
     let fixture = Fixture::new();
     let mut safety = IpcClient::spawn(&fixture, "move-editor", &["preflight", "events"]);
