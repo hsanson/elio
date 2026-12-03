@@ -368,7 +368,11 @@ mod unix_acceptance {
                     if libc::setsid() == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    if libc::ioctl(controlling_tty, libc::TIOCSCTTY, 0) == -1 {
+                    #[cfg(target_os = "macos")]
+                    let request = libc::TIOCSCTTY as u64;
+                    #[cfg(not(target_os = "macos"))]
+                    let request = libc::TIOCSCTTY;
+                    if libc::ioctl(controlling_tty, request, 0) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
                     libc::close(controlling_tty);
