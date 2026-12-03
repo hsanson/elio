@@ -27,6 +27,7 @@ struct OperationRef {
 struct Pending {
     reference: OperationRef,
     plan: RenamePlan,
+    duplicate: bool,
     expires: Instant,
 }
 
@@ -68,16 +69,20 @@ impl App {
         });
     }
 
-    pub(crate) fn begin_coordinated_rename(&mut self, plan: RenamePlan) -> anyhow::Result<()> {
+    pub(crate) fn begin_coordinated_rename(
+        &mut self,
+        plan: RenamePlan,
+        duplicate: bool,
+    ) -> anyhow::Result<()> {
         let Some(state) = self.coordination.as_mut() else {
-            return self.apply_coordinated_rename(plan, None);
+            return self.apply_coordinated_rename(plan, duplicate, None);
         };
         if state.pending.is_some() {
             self.status = "Waiting for another application's safety check".into();
             return Ok(());
         }
         if !state.ready {
-            return self.apply_coordinated_rename(plan, None);
+            return self.apply_coordinated_rename(plan, duplicate, None);
         }
         let source = NativePath::new(plan.source.clone())?;
         let destination = NativePath::new(plan.destination.clone())?;
@@ -108,6 +113,7 @@ impl App {
         state.pending = Some(Pending {
             reference,
             plan,
+            duplicate,
             expires: Instant::now() + timeout + Duration::from_millis(150),
         });
         self.status = "Checking other applications…".into();
@@ -146,6 +152,7 @@ impl App {
                             PreflightVerdict::Safe | PreflightVerdict::NoParticipants => {
                                 if let Err(error) = self.apply_coordinated_rename(
                                     pending.plan,
+                                    pending.duplicate,
                                     Some(&pending.reference),
                                 ) {
                                     self.status = format!("Rename failed: {error}");
@@ -294,6 +301,7 @@ impl App {
     fn apply_coordinated_rename(
         &mut self,
         plan: RenamePlan,
+        duplicate: bool,
         reference: Option<&OperationRef>,
     ) -> anyhow::Result<()> {
         if !self.file_operations.rename_is_open() {
@@ -315,6 +323,7 @@ impl App {
             self.status = reason.unwrap_or_else(|| "Rename changed; review and retry".into());
             return Ok(());
         };
+        let duplicate_paths = duplicate.then(|| (plan.source.clone(), plan.destination.clone()));
         if let Some(reference) = reference {
             self.verified(
                 reference,
@@ -331,6 +340,11 @@ impl App {
         } else {
             completion.status
         };
+        if let Some((source, destination)) = duplicate_paths {
+            self.apply_duplicate_rename_pairs(vec![(source, destination)]);
+            self.status = status;
+            return Ok(());
+        }
         let cwd = self.file_browser.cwd.clone();
         self.queue_directory_load(PendingDirectoryLoad {
             token: 0,

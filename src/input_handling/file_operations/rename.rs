@@ -151,11 +151,7 @@ impl App {
 
     pub(crate) fn confirm_rename(&mut self) -> Result<()> {
         if self.duplicates_is_open() {
-            let Some((original_name, new_name)) = self.file_operations.prepare_rename_names()
-            else {
-                return Ok(());
-            };
-            return self.confirm_duplicate_rename(original_name, new_name);
+            return self.confirm_duplicate_rename();
         }
         let old_path = self
             .file_browser
@@ -167,7 +163,7 @@ impl App {
         let Some(plan) = self.file_operations.prepare_rename_plan(&cwd, old_path) else {
             return Ok(());
         };
-        self.begin_coordinated_rename(plan)
+        self.begin_coordinated_rename(plan, false)
     }
 
     fn cancel_editor_rename_confirm(&mut self) {
