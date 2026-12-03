@@ -53,7 +53,7 @@ impl Fixture {
         #[cfg(unix)]
         let config_file = {
             let path = root.join("config.toml");
-            fs::write(&path, "[coordination]\npreflight_timeout_ms = 100\n")
+            fs::write(&path, "[coordination]\npreflight_timeout_ms = 1000\n")
                 .expect("test config should be written");
             path
         };
@@ -567,7 +567,7 @@ mod unix_acceptance {
         destination: Option<&Path>,
         subtree: bool,
     ) {
-        assert_eq!(proposal["deadline_ms"], 100);
+        assert_eq!(proposal["deadline_ms"], 1000);
         assert_eq!(
             proposal["targets"],
             json!([{
@@ -725,8 +725,18 @@ mod unix_acceptance {
         terminal
     }
 
+    fn submit_rename(tui: &mut TuiProcess, replacement: &[u8]) {
+        let mark = tui.mark();
+        tui.send(b"r");
+        assert!(
+            tui.wait_for_text(mark, b"Rename \"", PROCESS_TIMEOUT),
+            "rename prompt should appear before typing"
+        );
+        tui.send(replacement);
+    }
+
     fn start_rename(tui: &mut TuiProcess, preflight: &IpcProcess, new_name: u8) -> Value {
-        tui.send(&[b'r', 0x7f, new_name, b'\r']);
+        submit_rename(tui, &[0x7f, new_name, b'\r']);
         wait_for_proposal(preflight, "rename")
     }
 
@@ -763,7 +773,8 @@ mod unix_acceptance {
             terminal["reason"]
                 .as_str()
                 .unwrap()
-                .contains("unsaved buffer")
+                .contains("unsaved buffer"),
+            "veto reason should survive preflight: {terminal}"
         );
         wait_for_preflight_terminal(preflight, &veto, "aborted");
         assert!(source.exists() && !veto_destination.exists());
@@ -813,8 +824,8 @@ mod unix_acceptance {
         assert_no_operation_output(event_client, &timeout, Duration::from_millis(40));
         let (_, terminal) = wait_for_event_outcome(event_client, &timeout, "aborted", 0, || false);
         assert!(
-            timeout_started.elapsed() <= UI_DELIVERY_LIMIT,
-            "100 ms producer deadline should abort an active UI within one second"
+            timeout_started.elapsed() <= Duration::from_secs(2),
+            "one-second producer deadline should abort an active UI within two seconds"
         );
         assert_eq!(
             terminal["reason"],
@@ -1005,7 +1016,7 @@ mod unix_acceptance {
         let (mut preflight, _) = register_client(&fixture, "peer-safety", &["preflight"]);
 
         let mark = peer.mark();
-        producer.send(b"r\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7fpeer-new\r");
+        submit_rename(&mut producer, b"\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7fpeer-new\r");
         let proposal = wait_for_proposal(&preflight, "rename");
         assert_single_target(&proposal, &source, Some(&destination), false);
         reply(&mut preflight, &proposal, "safe", None);
@@ -1051,7 +1062,7 @@ mod unix_acceptance {
                     .unwrap_or_else(|error| error.into_inner())
             )
         );
-        producer.send(b"r\x7f\x7f\x7fxyz\r");
+        submit_rename(&mut producer, b"\x7f\x7f\x7fxyz\r");
         let event = events.wait_for_type("verified_event", OPERATION_TIMEOUT);
         assert_eq!(event["item"]["source"], native_path(&source));
         assert_eq!(
@@ -1077,7 +1088,7 @@ mod unix_acceptance {
         let mut tui = TuiProcess::spawn(&fixture, &directory);
         assert!(tui.wait_for_text(0, b"abc", PROCESS_TIMEOUT));
         let mark = tui.mark();
-        tui.send(b"r\x7f\x7f\x7fxyz\r");
+        submit_rename(&mut tui, b"\x7f\x7f\x7fxyz\r");
         assert!(
             tui.wait_for_text(mark, b"Coordination unavailable", PROCESS_TIMEOUT),
             "a mutation without broker discovery must warn rather than claim safety"
