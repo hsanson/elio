@@ -421,7 +421,7 @@ fn os_trash_commits_and_updates_a_peer_watching_the_parent() {
     assert_eq!(events[0]["item"]["subtree"], true);
     assert!(!source.exists());
 
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
     while second.screen_contains("a-trashable-directory") && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
