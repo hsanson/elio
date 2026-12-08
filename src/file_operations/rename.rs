@@ -1,9 +1,5 @@
 use super::FileOperationsState;
-use std::{
-    fs,
-    io::ErrorKind,
-    path::{Component, Path, PathBuf},
-};
+use std::{fs, path::Path, path::PathBuf};
 
 #[derive(Clone, Debug)]
 pub(crate) struct RenameOverlay {
@@ -12,15 +8,6 @@ pub(crate) struct RenameOverlay {
     pub(crate) input: String,
     pub(crate) cursor_col: usize,
     pub(crate) error: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RenamePlan {
-    pub(crate) source: PathBuf,
-    pub(crate) destination: PathBuf,
-    pub(crate) affects_subtree: bool,
-    original_name: String,
-    new_name: String,
 }
 
 pub(crate) struct RenameCompletion {
@@ -71,10 +58,9 @@ impl FileOperationsState {
             }
             return None;
         }
-        let mut components = Path::new(&new_name).components();
-        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        if new_name.contains('/') {
             if let Some(rename) = &mut self.rename {
-                rename.error = Some("Name must be a single filename".to_string());
+                rename.error = Some("Name cannot contain /".to_string());
             }
             return None;
         }
@@ -85,100 +71,61 @@ impl FileOperationsState {
         Some((original_name, new_name))
     }
 
-    pub(crate) fn prepare_rename_plan(
+    pub(crate) fn confirm_rename(
         &mut self,
         cwd: &Path,
         old_path: Option<PathBuf>,
-    ) -> Option<RenamePlan> {
-        let (original_name, new_name) = self.prepare_rename_names()?;
-        let Some(source) = old_path else {
+    ) -> Option<RenameCompletion> {
+        let Some(r) = &self.rename else {
+            return None;
+        };
+        let new_name = r.input.trim().to_string();
+        let original_name = r.original_name.clone();
+
+        if new_name.is_empty() {
+            if let Some(r) = &mut self.rename {
+                r.error = Some("Name cannot be empty".to_string());
+            }
+            return None;
+        }
+        if new_name.contains('/') {
+            if let Some(r) = &mut self.rename {
+                r.error = Some("Name cannot contain /".to_string());
+            }
+            return None;
+        }
+        if new_name == original_name {
+            self.rename = None;
+            return None;
+        }
+        let new_path = cwd.join(&new_name);
+        if new_path.exists() {
+            if let Some(r) = &mut self.rename {
+                r.error = Some(format!("\"{}\" already exists", new_name));
+            }
+            return None;
+        }
+
+        let Some(old_path) = old_path else {
             self.rename = None;
             return None;
         };
-        let metadata = match fs::symlink_metadata(&source) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                self.set_rename_error(rename_error(&original_name, error));
-                return None;
+        if let Err(error) = fs::rename(&old_path, &new_path) {
+            let msg = match error.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    format!("Permission denied renaming \"{}\"", original_name)
+                }
+                _ => format!("Could not rename: {error}"),
+            };
+            if let Some(r) = &mut self.rename {
+                r.error = Some(msg);
             }
-        };
-        let destination = cwd.join(&new_name);
-        match fs::symlink_metadata(&destination) {
-            Ok(_) => {
-                self.set_rename_error(format!("\"{}\" already exists", new_name));
-                return None;
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => {
-                self.set_rename_error(format!("Could not rename: {error}"));
-                return None;
-            }
-        }
-
-        Some(RenamePlan {
-            source,
-            destination,
-            affects_subtree: metadata.file_type().is_dir(),
-            original_name,
-            new_name,
-        })
-    }
-
-    pub(crate) fn apply_rename_plan(&mut self, plan: &RenamePlan) -> Option<RenameCompletion> {
-        if self.rename.as_ref().is_none_or(|overlay| {
-            overlay.original_name != plan.original_name || overlay.input.trim() != plan.new_name
-        }) {
-            self.set_rename_error("Rename changed during safety check; review and retry".into());
-            return None;
-        }
-        let metadata = match fs::symlink_metadata(&plan.source) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                self.set_rename_error(rename_error(&plan.original_name, error));
-                return None;
-            }
-        };
-        if metadata.file_type().is_dir() != plan.affects_subtree {
-            self.set_rename_error(format!(
-                "Could not rename \"{}\": source changed",
-                plan.original_name
-            ));
-            return None;
-        }
-        match fs::symlink_metadata(&plan.destination) {
-            Ok(_) => {
-                self.set_rename_error(format!("\"{}\" already exists", plan.new_name));
-                return None;
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => {
-                self.set_rename_error(format!("Could not rename: {error}"));
-                return None;
-            }
-        }
-        if let Err(error) = fs::rename(&plan.source, &plan.destination) {
-            self.set_rename_error(rename_error(&plan.original_name, error));
             return None;
         }
 
         self.rename = None;
-        Some(RenameCompletion {
-            new_path: plan.destination.clone(),
-            status: format!("Renamed \"{}\" → \"{}\"", plan.original_name, plan.new_name),
-        })
-    }
-
-    fn set_rename_error(&mut self, error: String) {
-        if let Some(rename) = &mut self.rename {
-            rename.error = Some(error);
-        }
-    }
-}
-
-fn rename_error(original_name: &str, error: std::io::Error) -> String {
-    match error.kind() {
-        ErrorKind::PermissionDenied => format!("Permission denied renaming \"{original_name}\""),
-        _ => format!("Could not rename: {error}"),
+        let status = format!("Renamed \"{}\" → \"{}\"", original_name, new_name);
+        Some(RenameCompletion { new_path, status })
     }
 }
 

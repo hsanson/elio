@@ -423,11 +423,6 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Ok(());
         }
-        if crate::config::key_bindings().matches_cancel_key(key)
-            && (self.cancel_waiting_for_broker() || self.cancel_pending_preflight())
-        {
-            return Ok(());
-        }
 
         if self.overlays.item_details.is_some() {
             if crate::config::key_bindings().matches_cancel_key(key)
@@ -465,10 +460,7 @@ impl App {
             return Ok(());
         }
 
-        if self.text_input_is_open()
-            && crate::config::key_bindings().action_for_key_in_context(key, self.key_context())
-                == Some(crate::config::Action::PasteItem)
-        {
+        if self.text_input_is_open() && crate::config::key_bindings().matches_paste_item_key(key) {
             #[cfg(any(
                 target_os = "linux",
                 target_os = "freebsd",
@@ -699,6 +691,7 @@ impl App {
             Action::Cut => self.cut(),
             Action::Paste => self.paste()?,
             Action::PasteItem => self.paste_system_file_clipboard()?,
+            Action::TextCursor(_) | Action::FuzzyResult(_) => {}
             Action::CopyItem => self.copy_items_to_system_clipboard(),
             Action::CreateArchive => self.open_archive_create_prompt(),
             Action::ExtractArchive => self.extract_focused_archive()?,

@@ -5,7 +5,6 @@ const SHELL_INTEGRATION_DOCS: &str = "https://elio-fm.github.io/docs/shell-integ
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HelpTopic {
     Root,
-    Ipc,
     Shell,
     ShellInit,
     ShellInstall,
@@ -55,7 +54,6 @@ fn text(topic: HelpTopic, styled: bool) -> String {
     };
     match topic {
         HelpTopic::Root => root_text(style),
-        HelpTopic::Ipc => ipc_text(style),
         HelpTopic::Shell => shell_text(style),
         HelpTopic::ShellInit => shell_command_text(
             style,
@@ -99,7 +97,6 @@ fn root_text(style: HelpStyle) -> String {
             "      {literal}--cwd-file{reset} <FILE>         Write the final directory to FILE on exit\n",
             "      {literal}--config{reset} <FILE>           Load configuration from FILE\n",
             "      {literal}--theme{reset} <FILE>            Load a theme from FILE\n",
-            "      {literal}--origin-id{reset} <ID>         Set the origin ID published in coordination events\n",
             "  {literal}-h, --help{reset}                    Print help\n",
             "  {literal}-V, --version{reset}                 Print version\n",
             "\n",
@@ -115,36 +112,7 @@ fn root_text(style: HelpStyle) -> String {
             "  {literal}elio portal status{reset}              Show XDG FileChooser portal integration status\n",
             "  {literal}elio portal disable{reset}             Disable XDG FileChooser portal integration\n",
             "\n",
-            "{heading}Coordination:{reset}\n",
-            "  {literal}elio ipc{reset}                        Run the JSON-lines integration helper\n",
-            "\n",
             "{heading}CLI documentation:{reset} {link}https://elio-fm.github.io/docs/cli/{reset}\n",
-        ),
-        heading = heading,
-        literal = literal,
-        link = link,
-        reset = reset,
-    )
-}
-
-fn ipc_text(style: HelpStyle) -> String {
-    let HelpStyle {
-        heading,
-        literal,
-        link,
-        reset,
-    } = style;
-    format!(
-        concat!(
-            "{heading}Usage:{reset} {literal}elio ipc{reset}\n",
-            "\n",
-            "Run the long-lived coordination helper for editor integrations.\n",
-            "JSON lines are read from stdin and written to stdout.\n",
-            "\n",
-            "{heading}Options:{reset}\n",
-            "  {literal}-h, --help{reset}  Print help\n",
-            "\n",
-            "{heading}Coordination protocol:{reset} {link}https://elio-fm.github.io/docs/coordination/{reset}\n",
         ),
         heading = heading,
         literal = literal,

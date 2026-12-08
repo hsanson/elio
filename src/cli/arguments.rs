@@ -11,13 +11,10 @@ use std::path::PathBuf;
 const RUN_USAGE: &str = "Usage: elio [OPTIONS] [PATH]";
 const SHELL_USAGE: &str = "Usage: elio shell init <SHELL>\n       elio shell install [SHELL]\n       elio shell uninstall [SHELL]";
 const PORTAL_USAGE: &str = "Usage: elio portal <COMMAND>";
-const IPC_USAGE: &str = "Usage: elio ipc";
 
 #[derive(Debug)]
 pub(super) enum Action {
     Run(Options),
-    Ipc,
-    IpcRelay,
     Help(HelpTopic),
     Version,
     ShellIntegration(ShellIntegrationCommand),
@@ -35,14 +32,6 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Action> {
     }
 
     match args.as_slice() {
-        [arg] if arg == "ipc" => return Ok(Action::Ipc),
-        [arg, help] if arg == "ipc" && is_help(help) => {
-            return Ok(Action::Help(HelpTopic::Ipc));
-        }
-        [arg, unexpected, ..] if arg == "ipc" => {
-            return Err(unexpected_argument_with_usage(unexpected, IPC_USAGE));
-        }
-        [arg] if arg == "--internal-ipc-relay" => return Ok(Action::IpcRelay),
         [arg] if arg == "--internal-user-fs-helper" => return Ok(Action::UserFsHelper),
         [arg] if arg == "--portal-service" => return Ok(Action::PortalService),
         [arg, socket_flag, socket] if arg == "--portal-chooser" && socket_flag == "--socket" => {
@@ -210,29 +199,6 @@ fn parse_options(args: Vec<String>) -> Result<Options> {
         }
         if arg.starts_with("--save-as=") {
             return Err(unexpected_argument(arg));
-        }
-
-        if path_option_matches(arg, "--origin-id") {
-            if options.origin_id.is_some() {
-                return Err(duplicate_option("--origin-id"));
-            }
-            let value = arg
-                .strip_prefix("--origin-id=")
-                .or_else(|| args.get(index + 1).map(String::as_str))
-                .unwrap_or("");
-            if value.len() > 128
-                || !value.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-                || !value
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || b"._-".contains(&ch))
-            {
-                return Err(anyhow::anyhow!(
-                    "error: '--origin-id' requires 1-128 ASCII letters, digits, '.', '_' or '-', starting with a letter or digit\n\n{RUN_USAGE}"
-                ));
-            }
-            options.origin_id = Some(value.to_owned());
-            index += if arg == "--origin-id" { 2 } else { 1 };
-            continue;
         }
 
         if path_option_matches(arg, "--config") {

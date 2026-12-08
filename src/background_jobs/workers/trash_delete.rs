@@ -47,14 +47,6 @@ struct TrashState {
     closed: bool,
 }
 
-struct TrashRunResult {
-    committed: Vec<TrashCommit>,
-    uncertain_roots: Vec<PathBuf>,
-    errors: Vec<String>,
-    warnings: Vec<String>,
-    stopped_early: bool,
-}
-
 impl TrashPool {
     pub(in crate::background_jobs) fn new(result_tx: mpsc::Sender<JobResult>) -> Self {
         let shared = Arc::new(TrashShared {
@@ -71,19 +63,12 @@ impl TrashPool {
         let worker = thread::spawn(move || {
             while let Some(request) = TrashShared::pop(&shared_worker) {
                 TrashShared::set_active(&shared_worker, true);
-                let TrashRunResult {
-                    committed,
-                    uncertain_roots,
-                    errors,
-                    warnings,
-                    stopped_early,
-                } = run_trash(
+                let (completed, errors, warnings, stopped_early) = run_trash(
                     &request,
                     &result_tx,
                     &shared_worker.cancelled,
                     &shared_worker.cancel_token,
                 );
-                let completed = committed.len();
                 TrashShared::set_active(&shared_worker, false);
 
                 let verb = if request.permanent {
@@ -144,10 +129,7 @@ impl TrashPool {
                         token: request.token,
                         completed,
                         done: true,
-                        stopped_early,
                         status: Some(status),
-                        committed,
-                        uncertain_roots,
                     }))
                     .is_err()
                 {
@@ -228,25 +210,12 @@ fn run_trash(
     result_tx: &mpsc::Sender<JobResult>,
     cancelled: &AtomicBool,
     cancel_token: &AtomicU64,
-) -> TrashRunResult {
+) -> (usize, Vec<String>, Vec<String>, bool) {
     if request.permanent {
         run_permanent_delete(request, result_tx, cancelled, cancel_token)
     } else {
         run_trash_batch(request, cancelled, cancel_token)
     }
-}
-
-fn validated_subtree(target: &crate::file_operations::TrashTarget) -> Result<bool, String> {
-    let metadata = fs::symlink_metadata(&target.path)
-        .map_err(|error| format!("Could not inspect \"{}\": {error}", target.name))?;
-    let subtree = metadata.file_type().is_dir();
-    if subtree != target.is_dir {
-        return Err(format!(
-            "Could not remove \"{}\": target changed after safety check",
-            target.name
-        ));
-    }
-    Ok(subtree)
 }
 
 /// Formats permanent-delete warnings the same way the restore worker does:
@@ -281,27 +250,42 @@ fn format_restore_metadata_warning(verb: &str, completed: usize, warnings: &[Str
 /// Delete each target permanently.
 ///
 /// Directories are first renamed into a staging area on the same filesystem
-/// (O(1), atomic), committed immediately, then deleted in parallel background
-/// workers with bounded concurrency. Staging cleanup failure does not revoke
-/// the verified removal from the original path. Files are removed in-place.
+/// (O(1), atomic), counted as completed immediately, then deleted in parallel
+/// background workers with bounded concurrency.  This makes large-directory
+/// deletion appear instant to the user while the actual unlink work happens
+/// concurrently.  Files are removed in-place with `remove_file` as before.
+///
+/// Cancellation stops processing new targets but always joins all staged
+/// cleanup workers before returning, so no staging entries are orphaned by
+/// a clean cancel.  If the process is killed before cleanup finishes, the
+/// startup sweep will reclaim leftover staging entries on next launch.
+///
+/// Sends throttled intermediate progress results so the UI chip updates
+/// during long operations.
 fn run_permanent_delete(
     request: &TrashRequest,
     result_tx: &mpsc::Sender<JobResult>,
     cancelled: &AtomicBool,
     cancel_token: &AtomicU64,
-) -> TrashRunResult {
+) -> (usize, Vec<String>, Vec<String>, bool) {
     let staging = staging_dir();
     let mut staged: Vec<(String, PathBuf)> = Vec::new();
-    let mut committed = Vec::new();
-    let mut uncertain_roots = Vec::new();
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
+    let mut completed = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    // Items deleted whose Recycle Bin `$I` sidecar could not be removed.
+    let mut warnings: Vec<String> = Vec::new();
     let mut stopped_early = false;
-    let mut last_progress_at = None;
+    let mut last_progress_at: Option<Instant> = None;
     #[cfg(target_os = "macos")]
     let restore_origins_trash_dir = macos_restore_origins_trash_dir();
+    // Collect names of top-level items successfully removed from the selected
+    // user's Trash so their restore origins can be pruned after the loop.
+    // Staged directories are included even if their background cleanup later
+    // fails: the item is already gone from Trash regardless of whether staging
+    // is reclaimed.
     #[cfg(target_os = "macos")]
-    let mut deleted_names = Vec::new();
+    let mut deleted_names: Vec<String> = Vec::new();
+    // `None` off Windows, so no sidecar cleanup ever happens there.
     let recycle_bin = crate::filesystem::recycle_bin_dir();
 
     for target in &request.targets {
@@ -312,77 +296,46 @@ fn run_permanent_delete(
             break;
         }
 
-        let subtree = match validated_subtree(target) {
-            Ok(subtree) => subtree,
-            Err(error) => {
-                errors.push(error);
-                continue;
-            }
-        };
-        let committed_before = committed.len();
-        let removed_from_original_location = if subtree {
+        let removed_from_original_location = if target.is_dir {
+            // Try rename-to-staging first.  If staging is unavailable or the
+            // rename fails (wrong filesystem, permissions), fall back to an
+            // in-place remove_dir_all.
             match staging
                 .as_ref()
-                .and_then(|staging| rename_into_staging(&target.path, staging))
+                .and_then(|s| rename_into_staging(&target.path, s))
             {
                 Some(staged_path) => {
-                    let verified = match fs::symlink_metadata(&target.path) {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                        Ok(_) => {
-                            errors.push(format!(
-                                "Could not verify deletion of \"{}\": the original path is still present",
-                                target.name
-                            ));
-                            uncertain_roots.push(target.path.clone());
-                            false
-                        }
-                        Err(error) => {
-                            errors.push(format!(
-                                "Could not verify deletion of \"{}\": {error}",
-                                target.name
-                            ));
-                            uncertain_roots.push(target.path.clone());
-                            false
-                        }
-                    };
                     staged.push((target.name.clone(), staged_path));
-                    verified
+                    true
                 }
                 None => match fs::remove_dir_all(&target.path) {
                     Ok(()) => true,
-                    Err(error) => finish_failed_permanent_delete(
-                        target,
-                        subtree,
-                        error,
-                        &mut errors,
-                        &mut uncertain_roots,
-                    ),
+                    Err(e) => {
+                        errors.push(format!("Could not delete \"{}\": {e}", target.name));
+                        false
+                    }
                 },
             }
         } else {
             match fs::remove_file(&target.path) {
                 Ok(()) => true,
-                Err(error) => finish_failed_permanent_delete(
-                    target,
-                    subtree,
-                    error,
-                    &mut errors,
-                    &mut uncertain_roots,
-                ),
+                Err(e) => {
+                    errors.push(format!("Could not delete \"{}\": {e}", target.name));
+                    false
+                }
             }
         };
         if removed_from_original_location {
-            committed.push(TrashCommit {
-                source: target.path.clone(),
-                destination: None,
-                subtree,
-            });
+            completed += 1;
             #[cfg(target_os = "macos")]
             collect_deleted_restore_origin(
                 &target.path,
                 restore_origins_trash_dir.as_deref(),
                 &mut deleted_names,
             );
+            // The `$R` content is gone (or staged out of the bin), so its paired
+            // `$I` sidecar must go too. A failure orphans only that sidecar;
+            // keep going and report it.
             if recycle_bin
                 .as_deref()
                 .is_some_and(|bin| crate::filesystem::is_recycle_bin_entry_in(&target.path, bin))
@@ -395,21 +348,19 @@ fn run_permanent_delete(
             }
         }
 
-        if !send_trash_progress(
-            result_tx,
-            request.token,
-            committed.len(),
-            committed.get(committed_before),
-            &mut last_progress_at,
-        ) {
+        if !send_trash_progress(result_tx, request.token, completed, &mut last_progress_at) {
             break;
         }
     }
 
-    for name in run_staged_cleanup(staged) {
-        warnings.push(format!(
-            "Deleted \"{name}\", but could not reclaim its staged contents"
-        ));
+    // Drain all staged directories even when stopped early — they are already
+    // gone from the user's view and must be fully reclaimed before we return.
+    // Any cleanup failures are surfaced as errors and the item is no longer
+    // counted as completed, so the final status accurately reflects reality.
+    let cleanup_errors = run_staged_cleanup(staged);
+    completed = completed.saturating_sub(cleanup_errors.len());
+    for name in cleanup_errors {
+        errors.push(format!("Could not delete \"{name}\": cleanup failed"));
     }
 
     #[cfg(target_os = "macos")]
@@ -417,50 +368,7 @@ fn run_permanent_delete(
         errors.push(format!("Could not update Trash restore metadata: {error}"));
     }
 
-    TrashRunResult {
-        committed,
-        uncertain_roots,
-        errors,
-        warnings,
-        stopped_early,
-    }
-}
-
-fn finish_failed_permanent_delete(
-    target: &crate::file_operations::TrashTarget,
-    subtree: bool,
-    delete_error: std::io::Error,
-    errors: &mut Vec<String>,
-    uncertain_roots: &mut Vec<PathBuf>,
-) -> bool {
-    match fs::symlink_metadata(&target.path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            errors.push(format!(
-                "Could not verify deletion of \"{}\": deletion reported {delete_error}, but the path disappeared",
-                target.name
-            ));
-            uncertain_roots.push(target.path.clone());
-            false
-        }
-        Ok(_) => {
-            errors.push(format!(
-                "Could not delete \"{}\": {delete_error}",
-                target.name
-            ));
-            if subtree {
-                uncertain_roots.push(target.path.clone());
-            }
-            false
-        }
-        Err(verification_error) => {
-            errors.push(format!(
-                "Could not verify deletion of \"{}\" after {delete_error}: {verification_error}",
-                target.name
-            ));
-            uncertain_roots.push(target.path.clone());
-            false
-        }
-    }
+    (completed, errors, warnings, stopped_early)
 }
 
 #[cfg(target_os = "macos")]
@@ -563,8 +471,8 @@ fn rename_into_staging(path: &Path, staging: &Path) -> Option<PathBuf> {
 /// Deletes all staged directories using a bounded worker pool.
 /// Cap: `min(available_parallelism, 4)`.
 ///
-/// Returns the original names of directories whose hidden staged contents
-/// could not be reclaimed. Their original source paths remain committed.
+/// Returns the original names of any directories that could not be deleted,
+/// so the caller can decrement `completed` and surface them as errors.
 fn run_staged_cleanup(staged: Vec<(String, PathBuf)>) -> Vec<String> {
     if staged.is_empty() {
         return Vec::new();
@@ -577,6 +485,8 @@ fn run_staged_cleanup(staged: Vec<(String, PathBuf)>) -> Vec<String> {
 
     let (tx, rx) = mpsc::channel::<(String, PathBuf)>();
     let rx = Arc::new(Mutex::new(rx));
+
+    // Each worker sends back the name on failure.
     let (err_tx, err_rx) = mpsc::channel::<String>();
 
     let workers: Vec<_> = (0..cap)
@@ -585,9 +495,7 @@ fn run_staged_cleanup(staged: Vec<(String, PathBuf)>) -> Vec<String> {
             let err_tx = err_tx.clone();
             thread::spawn(move || {
                 while let Ok((name, path)) = rx.lock().unwrap().recv() {
-                    if let Err(error) = fs::remove_dir_all(&path)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
+                    if fs::remove_dir_all(&path).is_err() {
                         let _ = err_tx.send(name);
                     }
                 }
@@ -601,8 +509,8 @@ fn run_staged_cleanup(staged: Vec<(String, PathBuf)>) -> Vec<String> {
     }
     drop(tx);
 
-    for worker in workers {
-        let _ = worker.join();
+    for w in workers {
+        let _ = w.join();
     }
 
     err_rx.iter().collect()
@@ -694,114 +602,88 @@ fn pid_is_alive(_pid: u32) -> bool {
 }
 
 /// Move all targets to the OS trash in a single batched operation.
+///
+/// On Linux, prefer `gio trash` so Elio uses the same Freedesktop/GVfs trash
+/// backend as GNOME Files and other desktop-aware tools.  The Rust `trash`
+/// crate remains the fallback for systems without GIO, unsupported mounts, or
+/// command failures that leave sources untouched.
+///
+/// Cancellation is checked once before the batch starts.  The batch itself
+/// is treated as atomic from Elio's perspective: once the OS call is in
+/// flight it cannot be interrupted mid-way.  No intermediate progress
+/// results are sent; the UI chip stays at 0/N until the call returns.
 fn run_trash_batch(
     request: &TrashRequest,
     cancelled: &AtomicBool,
     cancel_token: &AtomicU64,
-) -> TrashRunResult {
+) -> (usize, Vec<String>, Vec<String>, bool) {
     if cancelled.load(Ordering::Relaxed) || cancel_token.load(Ordering::Relaxed) == request.token {
-        return TrashRunResult {
-            committed: Vec::new(),
-            uncertain_roots: Vec::new(),
-            errors: Vec::new(),
-            warnings: Vec::new(),
-            stopped_early: true,
-        };
-    }
-    if let Some(error) = request
-        .targets
-        .iter()
-        .find_map(|target| validated_subtree(target).err())
-    {
-        return TrashRunResult {
-            committed: Vec::new(),
-            uncertain_roots: Vec::new(),
-            errors: vec![error],
-            warnings: Vec::new(),
-            stopped_early: false,
-        };
+        return (0, Vec::new(), Vec::new(), true);
     }
 
-    let paths = request
-        .targets
-        .iter()
-        .map(|target| target.path.as_path())
-        .collect::<Vec<_>>();
+    let paths: Vec<_> = request.targets.iter().map(|t| t.path.as_path()).collect();
+    let total = paths.len();
+
     #[cfg(unix)]
     if let Some(result) = trash_as_invoking_user(&paths) {
         return result;
     }
 
-    let (committed, uncertain_roots, errors, warnings) = match trash_with_system_backend(&paths) {
-        TrashBatchBackendResult::Completed(committed) => {
-            (committed, Vec::new(), Vec::new(), Vec::new())
-        }
+    match trash_with_system_backend(&paths) {
+        TrashBatchBackendResult::Completed => (total, Vec::new(), Vec::new(), false),
         #[cfg(any(test, target_os = "macos"))]
-        TrashBatchBackendResult::CompletedWithWarning { committed, warning } => {
-            (committed, Vec::new(), Vec::new(), vec![warning])
+        TrashBatchBackendResult::CompletedWithWarning { completed, warning } => {
+            (completed, Vec::new(), vec![warning], false)
         }
-        TrashBatchBackendResult::Failed {
-            committed,
-            uncertain_roots,
-            error,
-        } => (committed, uncertain_roots, vec![error], Vec::new()),
-    };
-    TrashRunResult {
-        committed,
-        uncertain_roots,
-        errors,
-        warnings,
-        stopped_early: false,
+        TrashBatchBackendResult::Failed { completed, error } => {
+            (completed, vec![error], Vec::new(), false)
+        }
     }
 }
 
 #[derive(Debug, Eq, PartialEq)]
 enum TrashBatchBackendResult {
-    Completed(Vec<TrashCommit>),
+    Completed,
     #[cfg(any(test, target_os = "macos"))]
     CompletedWithWarning {
-        committed: Vec<TrashCommit>,
+        completed: usize,
         warning: String,
     },
     Failed {
-        committed: Vec<TrashCommit>,
-        uncertain_roots: Vec<PathBuf>,
+        completed: usize,
         error: String,
     },
 }
 
 #[cfg(unix)]
-fn trash_as_invoking_user(paths: &[&Path]) -> Option<TrashRunResult> {
+fn trash_as_invoking_user(paths: &[&Path]) -> Option<(usize, Vec<String>, Vec<String>, bool)> {
     use crate::elevated_session::{InvocationContext, Request};
 
     match crate::elevated_session::context() {
         InvocationContext::Normal | InvocationContext::RootSession => None,
-        InvocationContext::ElevatedUnresolved => Some(TrashRunResult {
-            committed: Vec::new(),
-            uncertain_roots: Vec::new(),
-            errors: vec!["Could not resolve invoking user; nothing was trashed".to_string()],
-            warnings: Vec::new(),
-            stopped_early: false,
-        }),
+        InvocationContext::ElevatedUnresolved => Some((
+            0,
+            vec!["Could not resolve invoking user; nothing was trashed".to_string()],
+            Vec::new(),
+            false,
+        )),
         InvocationContext::Elevated(user) => {
             let owned = paths.iter().map(|path| (*path).to_path_buf()).collect();
             let response =
                 crate::elevated_session::run_as_invoking_user(user, &Request::Trash(owned));
             Some(match response {
-                Ok(response) => TrashRunResult {
-                    committed: response.committed,
-                    uncertain_roots: response.uncertain_roots,
-                    errors: response.error.into_iter().collect(),
-                    warnings: response.warning.into_iter().collect(),
-                    stopped_early: false,
-                },
-                Err(error) => TrashRunResult {
-                    committed: Vec::new(),
-                    uncertain_roots: paths.iter().map(|path| (*path).to_path_buf()).collect(),
-                    errors: vec![format!("Could not trash items: {error}")],
-                    warnings: Vec::new(),
-                    stopped_early: false,
-                },
+                Ok(response) => (
+                    response.completed,
+                    response.error.into_iter().collect(),
+                    response.warning.into_iter().collect(),
+                    false,
+                ),
+                Err(error) => (
+                    0,
+                    vec![format!("Could not trash items: {error}")],
+                    Vec::new(),
+                    false,
+                ),
             })
         }
     }
@@ -810,24 +692,25 @@ fn trash_as_invoking_user(paths: &[&Path]) -> Option<TrashRunResult> {
 #[cfg(unix)]
 pub(crate) fn run_user_trash_helper(paths: &[PathBuf]) -> crate::elevated_session::Response {
     let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
-    let (committed, uncertain_roots, error, warning) = match trash_with_system_backend(&refs) {
-        TrashBatchBackendResult::Completed(committed) => (committed, Vec::new(), None, None),
+    match trash_with_system_backend(&refs) {
+        TrashBatchBackendResult::Completed => crate::elevated_session::Response {
+            completed: paths.len(),
+            error: None,
+            warning: None,
+        },
         #[cfg(any(test, target_os = "macos"))]
-        TrashBatchBackendResult::CompletedWithWarning { committed, warning } => {
-            (committed, Vec::new(), None, Some(warning))
+        TrashBatchBackendResult::CompletedWithWarning { completed, warning } => {
+            crate::elevated_session::Response {
+                completed,
+                error: None,
+                warning: Some(warning),
+            }
         }
-        TrashBatchBackendResult::Failed {
-            committed,
-            uncertain_roots,
-            error,
-        } => (committed, uncertain_roots, Some(error), None),
-    };
-    crate::elevated_session::Response {
-        completed: committed.len(),
-        error,
-        warning,
-        committed,
-        uncertain_roots,
+        TrashBatchBackendResult::Failed { completed, error } => crate::elevated_session::Response {
+            completed,
+            error: Some(error),
+            warning: None,
+        },
     }
 }
 
@@ -840,31 +723,18 @@ fn trash_with_system_backend(paths: &[&Path]) -> TrashBatchBackendResult {
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let pending = trash_commits(paths);
         match trash_with_crate(paths) {
-            Ok(()) => TrashBatchBackendResult::Completed(pending),
+            Ok(()) => TrashBatchBackendResult::Completed,
             Err(error) => TrashBatchBackendResult::Failed {
-                committed: Vec::new(),
-                uncertain_roots: pending.into_iter().map(|commit| commit.source).collect(),
+                completed: 0,
                 error,
             },
         }
     }
 }
 
-fn trash_commits(paths: &[&Path]) -> Vec<TrashCommit> {
-    paths
-        .iter()
-        .map(|path| TrashCommit {
-            source: (*path).to_path_buf(),
-            destination: None,
-            subtree: fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir()),
-        })
-        .collect()
-}
-
 fn trash_with_crate(paths: &[&Path]) -> Result<(), String> {
-    ::trash::delete_all(paths.iter().copied()).map_err(|error| error.to_string())
+    ::trash::delete_all(paths.iter().copied()).map_err(|e| e.to_string())
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -910,7 +780,6 @@ fn correlate_trash_name(
 
 #[cfg(target_os = "macos")]
 fn trash_with_macos_finder(paths: &[&Path]) -> TrashBatchBackendResult {
-    let mut committed = trash_commits(paths);
     let trash_dir = crate::elevated_session::trash_home_dir().map(|home| home.join(".Trash"));
     let before = trash_dir
         .as_deref()
@@ -926,20 +795,21 @@ fn trash_with_macos_finder(paths: &[&Path]) -> TrashBatchBackendResult {
 
     if let Err(error) = trash_with_crate(paths) {
         return TrashBatchBackendResult::Failed {
-            committed: Vec::new(),
-            uncertain_roots: committed.into_iter().map(|commit| commit.source).collect(),
+            completed: 0,
             error,
         };
     }
 
+    let completed = paths.len();
     let mut warnings = Vec::new();
     let mut origins = Vec::new();
+
     match (trash_dir.as_deref(), before) {
         (_, Err(error)) => warnings.push(error),
         (Some(trash_dir), Ok(before)) => match macos_trash_snapshot(trash_dir) {
             Err(error) => warnings.push(error),
             Ok(after) => {
-                for (index, (path, identity)) in paths.iter().zip(source_identities).enumerate() {
+                for (path, identity) in paths.iter().zip(source_identities) {
                     let identity = match identity {
                         Ok(identity) => identity,
                         Err(error) => {
@@ -961,7 +831,6 @@ fn trash_with_macos_finder(paths: &[&Path]) -> TrashBatchBackendResult {
                             continue;
                         }
                     };
-                    committed[index].destination = Some(trash_dir.join(&actual_name));
                     let Ok(actual_name) = actual_name.into_string() else {
                         warnings.push(format!("for {:?}: Trash name is not valid UTF-8", path));
                         continue;
@@ -984,19 +853,16 @@ fn trash_with_macos_finder(paths: &[&Path]) -> TrashBatchBackendResult {
         }
     }
 
-    finish_macos_trash(committed, warnings)
+    finish_macos_trash(completed, warnings)
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn finish_macos_trash(
-    committed: Vec<TrashCommit>,
-    warnings: Vec<String>,
-) -> TrashBatchBackendResult {
+fn finish_macos_trash(completed: usize, warnings: Vec<String>) -> TrashBatchBackendResult {
     if warnings.is_empty() {
-        TrashBatchBackendResult::Completed(committed)
+        TrashBatchBackendResult::Completed
     } else {
         TrashBatchBackendResult::CompletedWithWarning {
-            committed,
+            completed,
             warning: warnings.join("; "),
         }
     }
@@ -1056,31 +922,29 @@ where
     G: FnMut(&[&Path]) -> GioTrashCommandResult,
     F: FnMut(&[&Path]) -> Result<(), String>,
 {
-    let pending = trash_commits(paths);
     for range in gio_trash_chunks(paths) {
         match run_gio(&paths[range.clone()]) {
             GioTrashCommandResult::Completed => {}
             GioTrashCommandResult::Unavailable => {
                 return finish_gio_unavailable_fallback(
-                    pending,
+                    paths,
                     range.start,
                     "gio trash is not available",
-                    |paths| run_fallback(paths),
+                    |p| run_fallback(p),
                 );
             }
             GioTrashCommandResult::Failed(error) => {
-                return finish_gio_failure_fallback(pending, range, &error, |paths| {
-                    run_fallback(paths)
-                });
+                return finish_gio_failure_fallback(paths, range, &error, |p| run_fallback(p));
             }
         }
     }
-    TrashBatchBackendResult::Completed(pending)
+
+    TrashBatchBackendResult::Completed
 }
 
 #[cfg(target_os = "linux")]
 fn finish_gio_unavailable_fallback<F>(
-    mut pending: Vec<TrashCommit>,
+    paths: &[&Path],
     remaining_start: usize,
     gio_error: &str,
     mut run_fallback: F,
@@ -1088,15 +952,17 @@ fn finish_gio_unavailable_fallback<F>(
 where
     F: FnMut(&[&Path]) -> Result<(), String>,
 {
-    let remaining = pending.split_off(remaining_start);
-    finish_with_fallback(remaining, pending, Vec::new(), gio_error, |paths| {
-        run_fallback(paths)
-    })
+    finish_with_fallback(
+        paths[remaining_start..].to_vec(),
+        remaining_start,
+        gio_error,
+        |p| run_fallback(p),
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn finish_gio_failure_fallback<F>(
-    mut pending: Vec<TrashCommit>,
+    paths: &[&Path],
     failed_range: std::ops::Range<usize>,
     gio_error: &str,
     mut run_fallback: F,
@@ -1104,28 +970,25 @@ fn finish_gio_failure_fallback<F>(
 where
     F: FnMut(&[&Path]) -> Result<(), String>,
 {
-    let mut affected = pending.split_off(failed_range.start);
-    let untouched = affected.split_off(failed_range.len());
-    let mut remaining = Vec::with_capacity(affected.len() + untouched.len());
-    let mut uncertain_roots = Vec::new();
+    let mut completed = failed_range.start;
+    let mut remaining = Vec::new();
 
-    for commit in affected {
-        match fs::symlink_metadata(&commit.source) {
-            Ok(_) => remaining.push(commit),
-            Err(_) => uncertain_roots.push(commit.source),
+    for path in &paths[failed_range.clone()] {
+        if path.exists() {
+            remaining.push(*path);
+        } else {
+            completed += 1;
         }
     }
-    remaining.extend(untouched);
-    finish_with_fallback(remaining, pending, uncertain_roots, gio_error, |paths| {
-        run_fallback(paths)
-    })
+    remaining.extend_from_slice(&paths[failed_range.end..]);
+
+    finish_with_fallback(remaining, completed, gio_error, |p| run_fallback(p))
 }
 
 #[cfg(target_os = "linux")]
 fn finish_with_fallback<F>(
-    remaining: Vec<TrashCommit>,
-    mut committed: Vec<TrashCommit>,
-    mut uncertain_roots: Vec<PathBuf>,
+    remaining: Vec<&Path>,
+    completed: usize,
     gio_error: &str,
     mut run_fallback: F,
 ) -> TrashBatchBackendResult
@@ -1133,45 +996,18 @@ where
     F: FnMut(&[&Path]) -> Result<(), String>,
 {
     if remaining.is_empty() {
-        return if uncertain_roots.is_empty() {
-            TrashBatchBackendResult::Completed(committed)
-        } else {
-            TrashBatchBackendResult::Failed {
-                committed,
-                uncertain_roots,
-                error: format!("Could not verify all trashed items: {gio_error}"),
-            }
-        };
+        return TrashBatchBackendResult::Completed;
     }
 
-    let paths = remaining
-        .iter()
-        .map(|commit| commit.source.as_path())
-        .collect::<Vec<_>>();
-    match run_fallback(&paths) {
-        Ok(()) => {
-            committed.extend(remaining);
-            if uncertain_roots.is_empty() {
-                TrashBatchBackendResult::Completed(committed)
-            } else {
-                TrashBatchBackendResult::Failed {
-                    committed,
-                    uncertain_roots,
-                    error: format!("Could not verify all trashed items: {gio_error}"),
-                }
-            }
-        }
-        Err(fallback_error) => {
-            uncertain_roots.extend(remaining.into_iter().map(|commit| commit.source));
-            TrashBatchBackendResult::Failed {
-                committed,
-                uncertain_roots,
-                error: format!(
-                    "Could not trash all items: {gio_error}; fallback failed: {fallback_error}"
-                ),
-            }
-        }
-    }
+    run_fallback(&remaining).map_or_else(
+        |fallback_error| TrashBatchBackendResult::Failed {
+            completed,
+            error: format!(
+                "Could not trash all items: {gio_error}; fallback failed: {fallback_error}"
+            ),
+        },
+        |()| TrashBatchBackendResult::Completed,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1248,19 +1084,17 @@ fn gio_trash_arg_len(path: &Path) -> usize {
     path.as_os_str().as_bytes().len() + 1
 }
 
-/// Send an intermediate permanent-delete result. Plain progress is throttled,
-/// but each verified commit is sent immediately so staged cleanup cannot delay
-/// its semantic event. Returns `false` if the receiver has been dropped.
+/// Send a throttled intermediate progress result for the permanent-delete
+/// worker.  Returns `false` if the receiver has been dropped (loop should
+/// break).
 fn send_trash_progress(
     result_tx: &mpsc::Sender<JobResult>,
     token: u64,
     completed: usize,
-    committed: Option<&TrashCommit>,
     last_progress_at: &mut Option<Instant>,
 ) -> bool {
     let now = Instant::now();
-    let due = committed.is_some()
-        || last_progress_at.is_none_or(|t| now.duration_since(t) >= PROGRESS_SEND_INTERVAL);
+    let due = last_progress_at.is_none_or(|t| now.duration_since(t) >= PROGRESS_SEND_INTERVAL);
     if due {
         *last_progress_at = Some(now);
         return result_tx
@@ -1268,10 +1102,7 @@ fn send_trash_progress(
                 token,
                 completed,
                 done: false,
-                stopped_early: false,
                 status: None,
-                committed: committed.into_iter().cloned().collect(),
-                uncertain_roots: Vec::new(),
             }))
             .is_ok();
     }

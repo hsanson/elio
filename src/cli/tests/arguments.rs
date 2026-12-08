@@ -28,17 +28,6 @@ fn standard_actions_are_recognized() {
         Action::UserFsHelper
     ));
     assert!(matches!(
-        parse(["--internal-ipc-relay".to_string()]).unwrap(),
-        Action::IpcRelay
-    ));
-    assert!(matches!(parse(["ipc".to_string()]).unwrap(), Action::Ipc));
-    assert!(matches!(
-        parse(strings(&["ipc", "--help"])).unwrap(),
-        Action::Help(HelpTopic::Ipc)
-    ));
-    let ipc_extra = parse(strings(&["ipc", "extra"])).unwrap_err().to_string();
-    assert!(ipc_extra.contains("Usage: elio ipc"));
-    assert!(matches!(
         parse(["--portal-service".to_string()]).unwrap(),
         Action::PortalService
     ));
@@ -58,38 +47,6 @@ fn hidden_portal_chooser_requires_a_socket() {
     ));
     assert!(parse(strings(&["--portal-chooser"])).is_err());
     assert!(parse(strings(&["--portal-chooser", "/tmp/request.sock"])).is_err());
-}
-
-#[test]
-fn explicit_origin_id_is_preserved_and_validated() {
-    let Action::Run(options) = parse(strings(&[
-        "--origin-id",
-        "editor.instance-1",
-        "--chooser-file",
-        "-",
-    ]))
-    .unwrap() else {
-        panic!("explicit origin should run elio")
-    };
-    assert_eq!(options.origin_id.as_deref(), Some("editor.instance-1"));
-
-    let Action::Run(inline) = parse(strings(&["--origin-id=editor.inline"])).unwrap() else {
-        panic!("inline origin should run elio")
-    };
-    assert_eq!(inline.origin_id.as_deref(), Some("editor.inline"));
-
-    for args in [
-        vec!["--origin-id"],
-        vec!["--origin-id", ""],
-        vec!["--origin-id="],
-        vec!["--origin-id", "bad/path"],
-        vec!["--origin-id", "unicode-é"],
-        vec!["--origin-id", " valid"],
-        vec!["--origin-id", "valid", "--origin-id", "duplicate"],
-    ] {
-        assert!(parse(strings(&args)).is_err(), "accepted {args:?}");
-    }
-    assert!(parse(vec![format!("--origin-id={}", "a".repeat(129))]).is_err());
 }
 
 #[test]

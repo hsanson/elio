@@ -331,7 +331,6 @@ pub(crate) fn run_with_startup_state(
     let RunOptions {
         start_dir,
         cwd_file,
-        origin_id,
     } = options;
     let chooser_launch = match save_as {
         Some(path) => ChooserLaunch::SaveAs(crate::chooser::resolve_startup(
@@ -347,9 +346,9 @@ pub(crate) fn run_with_startup_state(
         &drainer,
         &kitty_dnd,
         start_dir,
-        (start_focus, reveal_hidden_start_focus),
+        start_focus,
+        reveal_hidden_start_focus,
         chooser_launch,
-        origin_id,
     );
     restore_terminal(&mut terminal, &drainer, &kitty_dnd)?;
     let app_exit = result?;
@@ -379,13 +378,13 @@ pub(crate) fn run_portal_chooser(
         &drainer,
         &kitty_dnd,
         cwd.clone(),
-        (None, false),
+        None,
+        false,
         ChooserLaunch::Portal {
             mode,
             cancellation,
             cwd,
         },
-        None,
     );
     restore_terminal(&mut terminal, &drainer, &kitty_dnd)?;
     result?
@@ -475,9 +474,9 @@ fn run_app(
     drainer: &Drainer,
     kitty_dnd: &kitty_dnd::KittyDndRuntime,
     cwd: Option<PathBuf>,
-    (start_focus, reveal_hidden_start_focus): (Option<PathBuf>, bool),
+    start_focus: Option<PathBuf>,
+    reveal_hidden_start_focus: bool,
     chooser_launch: ChooserLaunch,
-    origin_id: Option<String>,
 ) -> Result<AppExit> {
     #[cfg(unix)]
     if kitty_dnd.is_enabled() {
@@ -506,7 +505,6 @@ fn run_app(
         ChooserLaunch::None => {}
     }
     app.refresh_git_branch();
-    app.enable_coordination(origin_id);
 
     // Enable terminal image previews. Detection handles the current policy:
     // Kitty, Ghostty, Warp, WezTerm, iTerm2, and Konsole auto-enable supported
@@ -568,9 +566,6 @@ fn run_app(
         // Only the cosmetic per-second relative-time tick (above) and the poll
         // cadence below stay focus-dependent.
         if app.process_background_jobs() {
-            dirty = true;
-        }
-        if app.process_coordination_notifications() {
             dirty = true;
         }
 

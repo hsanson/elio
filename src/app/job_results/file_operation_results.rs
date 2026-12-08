@@ -80,7 +80,6 @@ impl App {
     }
 
     pub(super) fn apply_paste_job_result(&mut self, build: PasteBuild) -> bool {
-        let coordinated_status = self.coordinated_paste_result(&build);
         if !self.file_operations.paste_job_is_current(build.token) {
             return false;
         }
@@ -89,7 +88,7 @@ impl App {
             let dest_dir = completion
                 .dest_dir
                 .unwrap_or_else(|| self.file_browser.cwd.clone());
-            let status = coordinated_status.unwrap_or_else(|| build.status.unwrap_or_default());
+            let status = build.status.unwrap_or_default();
             let defer_reload_for_same_dest =
                 completion.next_queued_dest.as_deref() == Some(dest_dir.as_path());
             // Only reload in-place when the user is still in the destination directory and not
@@ -130,10 +129,8 @@ impl App {
                 // directory, defer the reload until that paste finishes.
                 self.status = status;
             }
-            if let Some(request) = self.file_operations.start_next_queued_paste()
-                && let Err(error) = self.begin_cut_or_copy_paste(request)
-            {
-                self.report_runtime_error("Queued paste failed", &error);
+            if let Some(request) = self.file_operations.start_next_queued_paste() {
+                self.job_scheduler.submit_paste(request);
             }
         } else {
             self.file_operations.update_paste_progress(build.completed);
@@ -142,22 +139,18 @@ impl App {
     }
 
     pub(super) fn apply_trash_job_result(&mut self, build: TrashBuild) -> bool {
-        let coordinated_status = match self.coordinated_trash_result(&build) {
-            Ok(status) => status,
-            Err(error) => {
-                self.status = format!("Could not publish delete outcome: {error}");
-                None
-            }
-        };
         if !self.file_operations.trash_job_is_current(build.token) {
             return false;
         }
         if build.done {
-            let completion = self.file_operations.finish_trash_job(&build.committed);
+            // Only reposition the cursor when every target was actually removed. Cancelled or
+            // partially-failed operations leave some entries intact, so using the pre-computed
+            // survivor path would move the cursor away from entries that are still present.
+            let completion = self.file_operations.finish_trash_job(build.completed);
             let source_cwd = completion
                 .source_cwd
                 .unwrap_or_else(|| self.file_browser.cwd.clone());
-            let status = coordinated_status.unwrap_or_else(|| build.status.unwrap_or_default());
+            let status = build.status.unwrap_or_default();
             if let Some(paths) = completion.duplicate_targets.as_ref() {
                 self.remove_duplicate_paths(paths);
             }

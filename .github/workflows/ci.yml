@@ -74,13 +74,6 @@ jobs:
       - name: cargo test --locked
         run: cargo test --locked
 
-      - name: Real cross-user broker and elevated private-path protection
-        env:
-          ELIO_REQUIRE_PRIVILEGE_TEST: "1"
-        run: |
-          cargo test --locked --test coordination_security_cli cross_user_credentials_cannot_join_the_real_broker
-          cargo test --locked --test coordination_trash_cli elevated_private_directory_never_reaches_the_invoking_users_broker
-
       - name: cargo doc --locked --no-deps
         run: cargo doc --locked --no-deps
 
@@ -138,19 +131,6 @@ jobs:
 
       - name: cargo build --locked
         run: cargo build --locked
-
-      - name: cargo test --locked --test coordination_trash_windows_cli
-        run: cargo test --locked --test coordination_trash_windows_cli
-
-      - name: cargo test --locked (coordination)
-        run: >-
-          cargo test --locked
-          --test coordination_broker_cli
-          --test coordination_partial_cli
-          --test coordination_preflight_cli
-          --test coordination_security_cli
-          --test coordination_ui_cli
-          --test coordination_ui_operations_cli
 
       - name: cargo test --locked
         run: cargo test --locked

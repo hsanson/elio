@@ -54,8 +54,7 @@ pub(crate) fn trash_target_from_path(path: PathBuf) -> TrashTarget {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| path.display().to_string());
-    let is_dir =
-        std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir());
+    let is_dir = path.is_dir();
     TrashTarget { path, name, is_dir }
 }
 
@@ -119,10 +118,6 @@ impl FileOperationsState {
 
     pub(crate) fn dismiss_trash(&mut self) {
         self.trash = None;
-    }
-
-    pub(crate) fn restore_trash_overlay(&mut self, overlay: TrashOverlay) {
-        self.trash = Some(overlay);
     }
 
     pub(crate) fn open_trash_prompt(&mut self, targets: Vec<TrashTarget>, permanent: bool) {
@@ -205,27 +200,19 @@ impl FileOperationsState {
         }
     }
 
-    pub(crate) fn finish_trash_job(
-        &mut self,
-        committed: &[crate::filesystem::TrashCommit],
-    ) -> TrashJobCompletion {
+    pub(crate) fn finish_trash_job(&mut self, completed: usize) -> TrashJobCompletion {
         let progress = self.trash_progress.take();
-        let all_confirmed = progress
-            .as_ref()
-            .is_some_and(|progress| committed.len() == progress.total);
         let duplicate_targets = progress
             .as_ref()
-            .and_then(|progress| progress.duplicate_targets.as_ref())
-            .map(|targets| {
-                targets
-                    .iter()
-                    .filter(|path| committed.iter().any(|item| item.source == **path))
-                    .cloned()
-                    .collect::<Vec<_>>()
+            .and_then(|progress| {
+                (completed == progress.total).then(|| progress.duplicate_targets.clone())
             })
-            .filter(|targets| !targets.is_empty());
-        let next_selection = progress
-            .and_then(|progress| all_confirmed.then_some(progress.next_selection).flatten());
+            .flatten();
+        let next_selection = progress.and_then(|progress| {
+            (completed == progress.total)
+                .then_some(progress.next_selection)
+                .flatten()
+        });
         TrashJobCompletion {
             duplicate_targets,
             next_selection,

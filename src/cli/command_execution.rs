@@ -14,8 +14,6 @@ pub(crate) fn run() -> Result<ExitCode> {
 fn dispatch(action: Action) -> Result<ExitCode> {
     match action {
         Action::Run(options) => execute_elio(options),
-        Action::Ipc => elio::run_coordination_cli().map(|()| ExitCode::SUCCESS),
-        Action::IpcRelay => elio::run_coordination_relay().map(|()| ExitCode::SUCCESS),
         Action::Help(topic) => {
             help_output::print_help(topic);
             Ok(ExitCode::SUCCESS)
@@ -44,7 +42,6 @@ fn execute_elio(options: Options) -> Result<ExitCode> {
         reveal_hidden_start_focus,
         cwd_file,
         chooser_file,
-        origin_id,
         save_as,
         save_as_path,
         config_file,
@@ -55,7 +52,6 @@ fn execute_elio(options: Options) -> Result<ExitCode> {
         elio::RunOptions {
             start_dir,
             cwd_file,
-            origin_id,
         },
         start_focus,
         reveal_hidden_start_focus,

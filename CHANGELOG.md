@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Added cross-instance filesystem coordination and `elio ipc` for cooperative preflight checks and verified rename, move, trash, and delete events.
 - Added multi-tab browsing with up to 10 tabs, and configurable `new_tab`, `close_tab`, next/previous-tab, and `switch_tab_1`–`switch_tab_10` bindings. ([#268], [#360])
 - Added `[tabs] new_tab_destination` to choose where new tabs open using a path or command, with an optional fallback.
 - Added `[tabs] new_tab_position` to choose whether new tabs open at the end or after the active tab.
@@ -18,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `[ui] date_format` to choose relative or absolute timestamps for items. ([#381])
 - Added image previews in Contour. ([#372])
 - Added FileChooser portal support for LXTerminal and Contour. ([#410])
+- Made fuzzy finder navigation and text cursor movement rebindable, with Emacs-style shortcuts enabled by default. ([#399])
 
 ### Changed
 
@@ -28,7 +28,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Closed trash and delete confirmations when another application reports unsaved changes, while keeping other safety-check failures retryable.
 - Fixed Sixel previews redrawing incorrectly after closing overlays in tmux.
 - Fixed text clipboard copying over SSH when terminal identification variables are unavailable. ([#392])
 - Fixed a Kitty warning caused by enabling `modifyOtherKeys` alongside keyboard enhancement. ([#404])
@@ -456,6 +455,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [#410]: https://github.com/elio-fm/elio/issues/410
 [#404]: https://github.com/elio-fm/elio/issues/404
 [#403]: https://github.com/elio-fm/elio/issues/403
+[#399]: https://github.com/elio-fm/elio/issues/399
 [#392]: https://github.com/elio-fm/elio/issues/392
 [#384]: https://github.com/elio-fm/elio/issues/384
 [#381]: https://github.com/elio-fm/elio/issues/381
